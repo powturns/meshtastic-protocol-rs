@@ -1,0 +1,3 @@
+[submodule "meshtastic-micropb/src/protobufs"]
+	path = meshtastic-micropb/src/protobufs
+	url = https://github.com/meshtastic/protobufs
