@@ -1,0 +1,24 @@
+[package]
+name = "meshtastic-proto"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# no_std + no-alloc protobuf runtime. Default features (encode/decode/enable-64bit)
+# are already no_std/no-alloc; container-heapless-0-9 wires the container traits
+# onto heapless 0.9 types so generated messages use fixed-capacity storage.
+micropb = { version = "0.6.0", default-features = false, features = [
+	"encode",
+	"decode",
+	"enable-64bit",
+	"container-heapless-0-9",
+] }
+heapless = "0.9"
+
+[build-dependencies]
+micropb-gen = "0.6.0"
+prost-types = "0.14.4"
+protox = "0.9.1"
+
+[features]
+default = []
