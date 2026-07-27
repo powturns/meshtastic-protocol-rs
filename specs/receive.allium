@@ -15,7 +15,13 @@
 --
 -- A node does not deliver packets it cannot decrypt, nor packets not addressed to
 -- it or one of its channels; discarded frames record a reason (not_addressed,
--- undecryptable, or unknown_sender_key) observable via FrameDiagnostics.
+-- auth_failed, no_channel_decoded, or unknown_sender_key) observable via
+-- FrameDiagnostics. Those four are kept apart deliberately: only auth_failed is
+-- cryptographically meaningful, and folding it in with the rest is what makes an
+-- attack look like background noise.
+--
+-- Every delivered payload carries an `authenticity` verdict, so an application
+-- cannot mistake an unauthenticated channel broadcast for an authenticated DM.
 --
 -- Listen window: the sans-io core owns no timer. When the node listens and for how
 -- long is a device/transport-layer decision, intentionally out of scope here; the
@@ -45,21 +51,67 @@ given {
 -- Enumerations
 ------------------------------------------------------------
 
--- Why a received frame was discarded rather than delivered. Surfaced for
--- diagnostics so the two cases are observably distinct.
+-- Why a received frame was discarded rather than delivered.
+--
+-- Each variant names a genuinely different situation with a different remedy. A
+-- single "undecryptable" bucket used to cover three of these, which made the two
+-- cases an operator most needs separated — an attack and a misconfiguration —
+-- indistinguishable in the diagnostics.
 enum DiscardReason {
     -- The frame was not addressed to this node and did not arrive on any channel
-    -- this node participates in.
+    -- this node participates in. Ordinary background traffic on a shared mesh, not
+    -- a fault: expect the overwhelming majority of discards to be this.
     not_addressed
-    -- The frame was addressed to us / a matching channel, but decryption failed:
-    -- no matching channel key decoded it, or the PKC auth tag did not verify.
-    undecryptable
-    -- The frame looked like a PKC direct message to us, but no public key is
-    -- available for the sender, so the shared secret cannot be derived and the
-    -- frame cannot even be attempted. Distinct from `undecryptable` because the
-    -- remedy is different and actionable: the application must supply that peer's
-    -- key (see mesh/PeerKey). Nothing about the frame itself is wrong.
+    -- A PKC direct message to us whose CCM tag did not verify.
+    --
+    -- Cryptographically meaningful, and the only discard reason that is: somebody
+    -- transmitted a frame addressed to us, encrypted to a key pair we hold a half
+    -- of, that does not authenticate. That is corruption or a forgery attempt, and
+    -- it deserves to be counted and alerted on rather than folded in with routine
+    -- misses.
+    auth_failed
+    -- A channel frame that no hash-matching channel could turn into a parseable
+    -- Data message.
+    --
+    -- NOT the channel-path equivalent of auth_failed, and must not be read as one.
+    -- AES-CTR cannot detect a wrong key, so this only says the acceptance heuristic
+    -- was exhausted (see ClassifyInboundFrame for the predicate and its measured
+    -- false-accept rate). The usual cause is mundane: a neighbour's channel whose
+    -- 1-byte hash happens to collide with one of ours.
+    no_channel_decoded
+    -- A PKC direct message to us for which no public key is available for the
+    -- sender, so the shared secret cannot be derived and decryption cannot even be
+    -- attempted.
+    --
+    -- Distinct from auth_failed because the remedy is different and actionable: the
+    -- application must supply that peer's key (see mesh/PeerKey). Nothing about the
+    -- frame itself is wrong, and in particular this is NOT evidence of an attack.
     unknown_sender_key
+}
+
+-- What an application may conclude about a delivered frame's origin and integrity.
+--
+-- Derived from the encryption scheme, but kept as its own enum so the security
+-- property is stated in its own terms rather than inferred from a cipher name. The
+-- receive surface exposes this alongside every payload, because the three cases
+-- warrant genuinely different trust and an application that cannot tell them apart
+-- will treat the weakest as though it were the strongest.
+enum Authenticity {
+    -- PKC: the CCM tag verified, so the payload is intact and came from a holder of
+    -- the private key matching the public key we hold for that peer.
+    --
+    -- Caveats that remain even here: the key's provenance is unverified (see
+    -- mesh/PeerKey), and there is no replay protection — an attacker can resend a
+    -- captured frame and it will authenticate again.
+    authenticated
+    -- Channel symmetric: confidential to holders of the channel PSK, and nothing
+    -- more. No integrity and no origin authentication; `from` is an unverified
+    -- integer, and the payload is malleable. On the default channel the PSK is a
+    -- published constant, so "confidential" excludes almost nobody.
+    channel_confidential_only
+    -- Cleartext channel: no protection of any kind. Anyone in radio range read it,
+    -- and anyone could have written it.
+    unprotected
 }
 
 ------------------------------------------------------------
@@ -92,6 +144,13 @@ entity InboundFrame {
     scheme: mesh/EncryptionScheme when status = decrypted | delivered
     -- The channel whose hash matched (absent for a PKC direct message).
     channel: mesh/Channel? when status = decrypted | delivered
+
+    -- What the receiver may actually conclude about this frame. Delivered alongside
+    -- every payload rather than left for the application to infer from `scheme`, so
+    -- that an application handling only one case cannot silently accept the others.
+    -- Set together with `scheme` during classification; the OnlyPkcIsAuthenticated
+    -- and CleartextIsReportedUnprotected invariants pin the correspondence.
+    authenticity: Authenticity when status = decrypted | delivered
 
     status: received | decrypted | delivered | discarded
 
@@ -142,8 +201,10 @@ rule ReceiveFrame {
 -- the PKC overhead is a PKC direct message. Otherwise, if the frame is for us or
 -- broadcast and at least one of our channels' hashes matches the header byte, it
 -- is a channel message. Anything else was never for us: discarded as
--- not_addressed. A frame that WAS for us / a matching channel but that fails to
--- decrypt is discarded as undecryptable.
+-- not_addressed. A frame that WAS for us / a matching channel but yielded nothing
+-- usable is discarded with the reason that fits: auth_failed (PKC tag rejected),
+-- no_channel_decoded (channel heuristic exhausted), or unknown_sender_key (no key
+-- for the claimed sender).
 rule ClassifyInboundFrame {
     when: frame: InboundFrame.created
     requires: frame.status = received
@@ -162,25 +223,31 @@ rule ClassifyInboundFrame {
             else if pkc_decrypts(local, frame):
                 frame.status = decrypted
                 frame.scheme = pkc
+                frame.authenticity = authenticated
                 frame.received_portnum = decode_portnum(frame)
                 frame.received_payload_length = decode_payload_length(frame)
             else:
+                -- The tag did not verify: corruption or a forgery attempt. The one
+                -- discard reason with cryptographic weight behind it.
                 frame.status = discarded
-                frame.discard_reason = undecryptable
+                frame.discard_reason = auth_failed
         else if (frame.is_for_us or frame.is_broadcast)
             and local.channels_matching(frame.header.channel_hash).count > 0:
             -- Channel message: try each matching channel; accept the first whose
             -- output satisfies `plausible_data` (see the guidance — it is a parse
-            -- check, not an authentication). If none do, the frame is undecryptable.
+            -- check, not an authentication).
             if decoding != null:
                 frame.status = decrypted
                 frame.channel = decoding
                 frame.scheme = if decoding.key.is_cleartext: cleartext else: channel_symmetric
+                frame.authenticity = if decoding.key.is_cleartext: unprotected else: channel_confidential_only
                 frame.received_portnum = decode_portnum(frame)
                 frame.received_payload_length = decode_payload_length(frame)
             else:
+                -- The heuristic was exhausted. Says nothing cryptographic: most
+                -- often a neighbour's channel whose hash byte collides with ours.
                 frame.status = discarded
-                frame.discard_reason = undecryptable
+                frame.discard_reason = no_channel_decoded
         else:
             frame.status = discarded
             frame.discard_reason = not_addressed
@@ -192,7 +259,7 @@ rule ClassifyInboundFrame {
         -- `decoding_channel` names that winner (null if none decode). PKC decrypt
         -- uses X25519 ECDH (our private key + the sender's public key), SHA-256,
         -- then AES-256-CCM with an 8-byte auth tag; a frame whose tag fails to
-        -- verify is undecryptable.
+        -- verify is discarded as auth_failed.
         --
         -- THE ACCEPTANCE PREDICATE. `plausible_data(bytes)` is the whole basis on
         -- which a channel frame is accepted, and it must be written down because it
@@ -245,7 +312,7 @@ rule ClassifyInboundFrame {
         -- is a *hint*. Authentication happens only when the CCM tag verifies, which
         -- is also what confirms the sender really holds the matching private key. A
         -- frame claiming to be from a peer whose key we hold, but not encrypted to
-        -- that pair, is `undecryptable` — indistinguishable from corruption, and
+        -- that pair, is `auth_failed` — indistinguishable from corruption, and
         -- correctly so.
 }
 
@@ -295,6 +362,26 @@ invariant DeliveredChannelFrameMatchesHash {
             f.channel != null and f.channel.hash = f.header.channel_hash
 }
 
+-- Only the PKC path may ever be reported as authenticated. Stated as an invariant
+-- because it is the one claim the receive surface must never overstate: a channel
+-- frame carries no integrity and no origin proof, so labelling one `authenticated`
+-- would licence an application to trust an attacker-chosen `from`.
+invariant OnlyPkcIsAuthenticated {
+    for f in InboundFrames:
+        f.status in {decrypted, delivered} implies
+            (f.authenticity = authenticated implies f.scheme = pkc)
+            and (f.scheme != pkc implies f.authenticity != authenticated)
+}
+
+-- A cleartext frame is never reported as merely confidential — it had no protection
+-- at all, and conflating the two would hide that the payload crossed the air in the
+-- open.
+invariant CleartextIsReportedUnprotected {
+    for f in InboundFrames:
+        f.status in {decrypted, delivered} implies
+            (f.scheme = cleartext implies f.authenticity = unprotected)
+}
+
 ------------------------------------------------------------
 -- Actor Declarations
 ------------------------------------------------------------
@@ -340,16 +427,6 @@ surface FrameReception {
         -- frame that still parses IS delivered. Only the PKC branch, backed by the
         -- CCM tag, rejects frames on cryptographic grounds.
 
-    @guidance
-        -- What an application may conclude from a delivered frame differs sharply by
-        -- scheme, and the difference is not currently visible on the
-        -- DeliveredMessages surface — a gap worth closing:
-        --   * pkc              — authentic, and from the holder of the peer private
-        --                        key whose public key we hold. No replay protection.
-        --   * channel_symmetric — confidential to PSK holders only. No integrity, no
-        --                        origin authentication; header.from is unverified.
-        --   * cleartext        — no protection of any kind.
-
     @guarantee ListenWindowOwnedByTransport
         -- The sans-io protocol core owns no timer. The RX listen-window duration
         -- and its scheduling are entirely the device / transport layer's
@@ -380,6 +457,30 @@ surface DeliveredMessages {
         frame.received_payload_length
         frame.header.from
         frame.header.to
+        frame.authenticity
+        frame.scheme
+
+    @guarantee AuthenticityAccompaniesEveryPayload
+        -- `authenticity` is exposed with every delivered payload, not left for the
+        -- application to derive. Without it the surface presents an authenticated DM,
+        -- an unauthenticated channel broadcast and a cleartext frame identically, and
+        -- an application written for the first will silently accept the other two.
+        --
+        -- An implementation SHOULD make this non-ignorable — carried in the delivery
+        -- type rather than offered as a field the caller may skip reading.
+
+    @guidance
+        -- `from` is only meaningful when authenticity = authenticated. On the other
+        -- two it is an attacker-choosable integer from the header with no
+        -- cryptographic binding, and must not be used for access-control or identity
+        -- decisions. It is exposed because it is genuinely useful for display and
+        -- for correlating traffic, not because it is trustworthy.
+
+    @guidance
+        -- Even `authenticated` does not mean "fresh". There is no replay protection
+        -- in this MVP, so a captured PKC frame replayed later will authenticate
+        -- again. An application that acts on a delivered message must tolerate
+        -- duplicates.
 }
 
 -- Diagnostics view of discarded frames: why each was dropped.
@@ -393,4 +494,29 @@ surface FrameDiagnostics {
         frame.header.from
         frame.header.to
         frame.header.channel_hash
+        frame.rx_snr
+        frame.rx_rssi
+
+    @guarantee DiscardReasonsAreActionable
+        -- The four reasons are not interchangeable and MUST NOT be collapsed into a
+        -- single counter. Each implies a different response:
+        --   * not_addressed      — routine; expect this to dominate.
+        --   * auth_failed        — the only cryptographically meaningful one. Someone
+        --                         sent us a frame that failed to authenticate:
+        --                         corruption or forgery. Worth alerting on.
+        --   * no_channel_decoded — usually a hash collision with a neighbour's
+        --                         channel. Not an attack signal (AES-CTR cannot
+        --                         detect a wrong key at all).
+        --   * unknown_sender_key — configuration: the application has not supplied
+        --                         that peer's public key. Actionable, and not an
+        --                         attack signal either.
+        --
+        -- Folding auth_failed together with the other two is what makes an attack
+        -- look like ordinary background noise.
+
+    @guidance
+        -- rx_snr and rx_rssi are exposed here because a run of auth_failed at
+        -- healthy signal levels reads very differently from the same count at the
+        -- noise floor: the first suggests someone is transmitting at us, the second
+        -- suggests marginal reception.
 }
