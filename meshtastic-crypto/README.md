@@ -72,6 +72,32 @@ in its own error enum without becoming generic — which is what keeps `AuthFail
 ("someone is forging frames") distinguishable from `WeakPublicKey` ("this peer's
 key is unusable") instead of both collapsing into one opaque `Decrypt` variant.
 
+## Peer public keys
+
+PKC needs the *peer's* X25519 public key in both directions — to encrypt to them,
+and to authenticate a message from them. **The 16-byte on-air header does not carry
+it**, so the receiver must already hold it. `DirectCipher` therefore takes
+`their_public` as a parameter: this crate never stores, learns or looks up peer
+keys, exactly as it never reads a clock or an RNG.
+
+Where they come from is the caller's problem, and the specs model it as an
+application-supplied port (`specs/domain.allium`, `PeerKey`). Be aware what that
+means for the security claim: in real Meshtastic these keys arrive in
+*unauthenticated* NodeInfo broadcasts, so PKC authenticates "whoever's key you
+recorded", not the node — trust-on-first-use with no pinning. There is also no
+replay protection here and no forward secrecy (the keys are static-static).
+
+`PublicKey` has no infallible constructor: `TryFrom<[u8; 32]>` and
+`TryFrom<&[u8]>` reject an all-zero key (`KeyError::WeakPublicKey`), so a key store
+cannot be seeded with the canonical non-contributory value. That is an *early
+filter*, not the complete small-order test — the remaining low-order points are
+deliberately not enumerated, because a mistyped table would reject a legitimate key
+and break interop, and checking them properly needs curve arithmetic the default
+build has no dependency for. The complete guarantee is `DirectCipher`'s all-zero
+*shared secret* check, which catches every small-order peer key (the clamped X25519
+scalar is a multiple of the cofactor) and surfaces as `DirectError::WeakPublicKey`
+at first use.
+
 ## Nonce discipline
 
 AES-CTR and AES-CCM fail catastrophically on `(key, nonce)` reuse, and the PKC key

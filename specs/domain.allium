@@ -73,6 +73,30 @@ value KeyPair {
     has_public_key: Boolean
 }
 
+-- An X25519 public key this node holds for a *peer*. Needed in both directions: to
+-- encrypt a direct message to that peer, and to authenticate one received from it
+-- (the AES key comes from a static-static ECDH, so one key serves both).
+--
+-- **The on-air frame does not carry it.** The 16-byte header has no room for a
+-- 32-byte key, so the receiver must already hold it: a PKC message to an unknown
+-- peer cannot be sent, and one from an unknown peer cannot be decrypted. Both
+-- outcomes are modelled (see SendRejection.missing_pkc_key in send.allium and
+-- DiscardReason.unknown_sender_key in receive.allium).
+--
+-- This is an application-supplied *port*, not a store this library owns. The MVP
+-- learns no keys from the mesh — NODEINFO_APP handling and a node database are out
+-- of scope — so the application supplies peer keys and this specification only ever
+-- *reads* them. That mirrors how packet ids and the PKC extra-nonce are injected.
+--
+-- Provenance is consequently the application's problem, and an unsolved one: in
+-- real Meshtastic these keys arrive in unauthenticated NodeInfo broadcasts, so a key
+-- attests to "whoever we recorded", not to the node named. The existence of a
+-- PeerKey means a key is available, and says nothing about how it was verified.
+entity PeerKey {
+    owner: LocalNode
+    node: NodeAddress
+}
+
 -- The 16-byte wire header that precedes the encrypted payload. Little-endian on
 -- the wire; there is no length prefix (payload length = frame length - 16).
 value FrameHeader {
@@ -128,10 +152,18 @@ entity LocalNode {
     keys: KeyPair
     -- The channels this node participates in.
     channels: Channel with owner = this
+    -- Peer public keys the application has made available. Read-only here: nothing
+    -- in this specification adds to or removes from this set.
+    peer_keys: PeerKey with owner = this
 
     -- Channels whose 1-byte hash matches a received header byte. Used during the
     -- receive flow to select the decryption channel.
     channels_matching(h): channels where hash = h
+
+    -- The peer key for an address, if the application supplied one. Consulted on
+    -- both the send and the receive path; absent means PKC is impossible for that
+    -- peer in that direction.
+    peer_key(n): peer_keys where node.node_num = n.node_num
 }
 
 -- A configured channel this node participates in. Identified on the wire by a

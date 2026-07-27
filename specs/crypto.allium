@@ -82,8 +82,15 @@ contract DirectMessageCipher {
         -- plaintext.
 
     @invariant PkcFraming
-        -- A PKC packet is marked pki_encrypted = true, carries the sender's
-        -- public key, and is sent with channel-hash 0.
+        -- A PKC packet is sent with channel-hash 0. That is the *only* marking the
+        -- 16-byte on-air header carries.
+        --
+        -- It does not carry the sender's public key: there is no room in 16 bytes,
+        -- so the receiver must already hold it (see mesh/PeerKey). `pki_encrypted`
+        -- and `public_key` are fields of the *protobuf* MeshPacket, which is the
+        -- phone-API / MQTT representation; the firmware sets them locally after a
+        -- successful decrypt. A wire codec hunting for either in the header is
+        -- looking for bits that do not exist.
 
     @invariant AuthenticatedDecrypt
         -- Decryption verifies the 8-byte auth tag; a frame whose tag does not

@@ -11,7 +11,8 @@
 
 use meshtastic_crypto::{
     AeadBackend, AeadError, ComposedPkc, DirectCipher, DirectError, DirectErrorKind, ExtraNonce,
-    NodeNum, PacketId, PkcError, PrivateKey, PublicKey, SoftwareCrypto, SoftwareDirectCipher,
+    KeyAgreement, NodeNum, PacketId, PkcError, PrivateKey, PublicKey, SoftwareCrypto,
+    SoftwareDirectCipher,
 };
 
 // RFC 7748 §6.1 test keypairs.
@@ -101,7 +102,7 @@ where
     let n = cipher
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             ID,
             SENDER,
             ExtraNonce::from_csprng_u32(0x0BAD_F00D),
@@ -139,7 +140,7 @@ fn composed_backend_round_trips() {
     let m = cipher
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             ID,
             SENDER,
             &mut buf,
@@ -163,7 +164,7 @@ fn auth_failure_survives_the_single_error_parameter() {
     let err = cipher
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             ID,
             SENDER,
             &mut buf,
@@ -184,33 +185,18 @@ fn auth_failure_survives_the_single_error_parameter() {
 /// everything to a single opaque `Decrypt` variant.
 #[test]
 fn error_kind_is_backend_agnostic() {
-    // An all-zero peer key is low-order: the shared secret is all zeros.
     let cipher = DirectCipher::new(composed());
     let mut buf = [0u8; 64];
-    let err = cipher
-        .encrypt(
-            &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from([0u8; 32]),
-            ID,
-            SENDER,
-            ExtraNonce::from_csprng_u32(1),
-            &mut buf,
-            8,
-        )
-        .expect_err("a low-order public key must be rejected");
-
-    assert_eq!(err.kind(), DirectErrorKind::WeakPublicKey);
 
     // The kind is a plain enum: storable, comparable, and free of `E`.
     fn record<E>(e: &DirectError<E>) -> DirectErrorKind {
         e.kind()
     }
-    assert_eq!(record(&err), DirectErrorKind::WeakPublicKey);
 
     let short = cipher
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             ID,
             SENDER,
             &mut buf,
@@ -218,6 +204,61 @@ fn error_kind_is_backend_agnostic() {
         )
         .expect_err("a frame shorter than the PKC overhead is invalid");
     assert_eq!(short.kind(), DirectErrorKind::CiphertextTooShort);
+    assert_eq!(record(&short), DirectErrorKind::CiphertextTooShort);
+}
+
+/// The complete small-order rejection: an all-zero **shared secret** must abort the
+/// derivation, whatever produced it.
+///
+/// `PublicKey` rejects the all-zero key at construction, but that is only an early
+/// filter — the other low-order points are not enumerated there (no curve
+/// arithmetic in the default build, and a mistyped table would break interop). The
+/// real guarantee is this one, and it holds for *every* small-order peer key because
+/// the clamped X25519 scalar is a multiple of the cofactor. Driving it through a
+/// backend that returns a zero secret tests the check itself without needing a
+/// hardcoded low-order constant.
+#[test]
+fn zero_shared_secret_is_rejected_however_it_arises() {
+    struct ZeroDh;
+
+    impl KeyAgreement for ZeroDh {
+        type Error = core::convert::Infallible;
+
+        fn diffie_hellman(
+            &self,
+            _our_private: &PrivateKey,
+            _their_public: &PublicKey,
+        ) -> Result<[u8; 32], Self::Error> {
+            Ok([0u8; 32])
+        }
+    }
+
+    let cipher = DirectCipher::new(ComposedPkc::new(
+        SoftwareCrypto::new(),
+        ZeroDh,
+        SoftwareCrypto::new(),
+    ));
+    let mut buf = [0u8; 64];
+
+    let err = cipher
+        .encrypt(
+            &PrivateKey::from(ALICE_PRIV),
+            // A perfectly well-formed key; the backend is what yields a zero secret.
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
+            ID,
+            SENDER,
+            ExtraNonce::from_csprng_u32(1),
+            &mut buf,
+            8,
+        )
+        .expect_err("an all-zero shared secret must abort key derivation");
+
+    assert!(matches!(err, DirectError::WeakPublicKey));
+    assert_eq!(err.kind(), DirectErrorKind::WeakPublicKey);
+    assert!(
+        buf.iter().all(|&b| b == 0),
+        "nothing may be written when derivation fails"
+    );
 }
 
 /// `PkcError` keeps *which* backend faulted, so collapsing `DirectError` to one

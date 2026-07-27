@@ -18,10 +18,16 @@ const SHARED: [u8; 32] = hex!("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e337
 fn x25519_rfc7748_both_directions_agree() {
     let sw = SoftwareCrypto::new();
     let alice = sw
-        .diffie_hellman(&PrivateKey::from(ALICE_PRIV), &PublicKey::from(BOB_PUB))
+        .diffie_hellman(
+            &PrivateKey::from(ALICE_PRIV),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
+        )
         .unwrap();
     let bob = sw
-        .diffie_hellman(&PrivateKey::from(BOB_PRIV), &PublicKey::from(ALICE_PUB))
+        .diffie_hellman(
+            &PrivateKey::from(BOB_PRIV),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
+        )
         .unwrap();
     assert_eq!(alice, SHARED);
     assert_eq!(bob, SHARED);

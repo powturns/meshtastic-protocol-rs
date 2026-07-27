@@ -72,7 +72,7 @@ fn pkc_cross_node_roundtrip() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             pid,
             sender,
             ExtraNonce::from_csprng_u32(0xDEAD_BEEF),
@@ -86,7 +86,7 @@ fn pkc_cross_node_roundtrip() {
     let m = dc
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             pid,
             sender,
             &mut buf,
@@ -108,7 +108,7 @@ fn pkc_tampered_tag_fails_auth() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             pid,
             sender,
             ExtraNonce::from_csprng_u32(1),
@@ -119,7 +119,7 @@ fn pkc_tampered_tag_fails_auth() {
     buf[0] ^= 0x01; // flip a ciphertext byte
     let r = dc.decrypt(
         &PrivateKey::from(BOB_PRIV),
-        &PublicKey::from(ALICE_PUB),
+        &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
         pid,
         sender,
         &mut buf,
@@ -128,20 +128,23 @@ fn pkc_tampered_tag_fails_auth() {
     assert!(matches!(r, Err(DirectError::AuthFailed)));
 }
 
+/// An all-zero public key is now rejected at *construction*, so it can never reach
+/// a cipher. This is the early filter; the complete small-order rejection is the
+/// all-zero-shared-secret check exercised in `tests/facade.rs`.
 #[test]
-fn pkc_low_order_public_key_rejected() {
-    let dc = SoftwareDirectCipher::software();
-    let mut buf = [0u8; 32];
-    let r = dc.encrypt(
-        &PrivateKey::from(ALICE_PRIV),
-        &PublicKey::from([0u8; 32]), // low-order point → all-zero shared secret
-        PacketId(1),
-        NodeNum(1),
-        ExtraNonce::from_csprng_u32(1),
-        &mut buf,
-        4,
+fn all_zero_public_key_rejected_at_construction() {
+    assert_eq!(
+        PublicKey::try_from([0u8; 32]),
+        Err(meshtastic_crypto::KeyError::WeakPublicKey)
     );
-    assert!(matches!(r, Err(DirectError::WeakPublicKey)));
+    // Same check on the slice path, which the wire layer will use.
+    assert_eq!(
+        PublicKey::try_from([0u8; 32].as_slice()),
+        Err(meshtastic_crypto::KeyError::WeakPublicKey)
+    );
+    // A real key still round-trips through validation unchanged.
+    let key = PublicKey::try_from(BOB_PUB).expect("RFC 7748 key is contributory");
+    assert_eq!(key.as_bytes(), &BOB_PUB);
 }
 
 #[test]
@@ -151,7 +154,7 @@ fn pkc_buffer_too_small_rejected_before_mutation() {
     let snapshot = buf;
     let r = dc.encrypt(
         &PrivateKey::from(ALICE_PRIV),
-        &PublicKey::from(BOB_PUB),
+        &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
         PacketId(1),
         NodeNum(1),
         ExtraNonce::from_csprng_u32(1),
@@ -203,7 +206,7 @@ fn pkc_roundtrip_at_max_frame_plaintext() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             ExtraNonce::from_csprng_u32(0xABCD_1234),
@@ -219,7 +222,7 @@ fn pkc_roundtrip_at_max_frame_plaintext() {
     let m = dc
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             &mut buf,
@@ -236,7 +239,7 @@ fn pkc_empty_plaintext_roundtrips_to_bare_overhead() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             ExtraNonce::from_csprng_u32(9),
@@ -249,7 +252,7 @@ fn pkc_empty_plaintext_roundtrips_to_bare_overhead() {
     let m = dc
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             &mut buf,
@@ -267,7 +270,7 @@ fn pkc_absurd_plaintext_len_errors_rather_than_overflowing() {
     let mut buf = [0u8; 32];
     let r = dc.encrypt(
         &PrivateKey::from(ALICE_PRIV),
-        &PublicKey::from(BOB_PUB),
+        &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
         PacketId(1),
         NodeNum(1),
         ExtraNonce::from_csprng_u32(1),
@@ -333,7 +336,7 @@ fn pkc_wrong_sender_in_nonce_fails_auth() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             ExtraNonce::from_csprng_u32(1),
@@ -344,7 +347,7 @@ fn pkc_wrong_sender_in_nonce_fails_auth() {
 
     let r = dc.decrypt(
         &PrivateKey::from(BOB_PRIV),
-        &PublicKey::from(ALICE_PUB),
+        &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
         PacketId(1),
         NodeNum(2), // wrong sender
         &mut buf,
@@ -362,7 +365,7 @@ fn pkc_auth_failure_zeroes_the_buffer() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             PacketId(1),
             NodeNum(1),
             ExtraNonce::from_csprng_u32(1),
@@ -374,7 +377,7 @@ fn pkc_auth_failure_zeroes_the_buffer() {
 
     let r = dc.decrypt(
         &PrivateKey::from(BOB_PRIV),
-        &PublicKey::from(ALICE_PUB),
+        &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
         PacketId(1),
         NodeNum(1),
         &mut buf,
@@ -425,7 +428,7 @@ fn pkc_ciphertext_too_short_rejected() {
     let mut buf = [0u8; 8];
     let r = dc.decrypt(
         &PrivateKey::from(BOB_PRIV),
-        &PublicKey::from(ALICE_PUB),
+        &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
         PacketId(1),
         NodeNum(1),
         &mut buf,

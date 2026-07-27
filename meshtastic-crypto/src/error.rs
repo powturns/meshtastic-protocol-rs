@@ -39,6 +39,9 @@ pub enum KeyError {
     InvalidPskLength,
     /// A key slice was not exactly 32 bytes.
     InvalidKeyLength,
+    /// A public key was non-contributory (all zeros) and cannot produce a shared
+    /// secret. See [`crate::PublicKey`] for what this does and does not catch.
+    WeakPublicKey,
 }
 
 #[cfg(any(feature = "debug", test))]
@@ -47,6 +50,7 @@ impl fmt::Display for KeyError {
         match self {
             Self::InvalidPskLength => f.write_str("pre-shared key longer than 32 bytes"),
             Self::InvalidKeyLength => f.write_str("key must be exactly 32 bytes"),
+            Self::WeakPublicKey => f.write_str("public key is all zeros (non-contributory)"),
         }
     }
 }

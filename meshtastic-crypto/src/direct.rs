@@ -53,8 +53,8 @@ pub type DirectResult<T, E> = Result<T, DirectError<E>>;
 /// # ];
 ///
 /// let cipher = SoftwareDirectCipher::software();
-/// let (alice_priv, alice_pub) = (PrivateKey::from(ALICE_PRIV), PublicKey::from(ALICE_PUB));
-/// let (bob_priv, bob_pub) = (PrivateKey::from(BOB_PRIV), PublicKey::from(BOB_PUB));
+/// let (alice_priv, alice_pub) = (PrivateKey::from(ALICE_PRIV), PublicKey::try_from(ALICE_PUB)?);
+/// let (bob_priv, bob_pub) = (PrivateKey::from(BOB_PRIV), PublicKey::try_from(BOB_PUB)?);
 /// let (id, sender) = (PacketId(0x1234), NodeNum(0xAABB_CCDD));
 ///
 /// // Encrypt in place, leaving room for the 12-byte overhead.

@@ -116,7 +116,7 @@ fn frozen_pkc_vector_is_stable() {
     let n = dc
         .encrypt(
             &PrivateKey::from(ALICE_PRIV),
-            &PublicKey::from(BOB_PUB),
+            &PublicKey::try_from(BOB_PUB).expect("test vector is a valid public key"),
             PACKET_ID,
             SENDER,
             ExtraNonce::from_csprng_u32(0x1122_3344),
@@ -132,7 +132,7 @@ fn frozen_pkc_vector_is_stable() {
     let m = dc
         .decrypt(
             &PrivateKey::from(BOB_PRIV),
-            &PublicKey::from(ALICE_PUB),
+            &PublicKey::try_from(ALICE_PUB).expect("test vector is a valid public key"),
             PACKET_ID,
             SENDER,
             &mut buf,

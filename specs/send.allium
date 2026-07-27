@@ -31,7 +31,9 @@ enum SendRejection {
     -- The assembled frame would exceed the 255-byte LoRa maximum.
     oversize
     -- A direct message was requested but this node lacks a private key, or the
-    -- recipient's public key is unknown.
+    -- recipient's public key is unknown. Produced by EncryptOrRejectMessage; the
+    -- recipient's key is looked up through mesh/LocalNode.peer_key, the
+    -- application-supplied port.
     missing_pkc_key
 }
 
@@ -101,9 +103,12 @@ rule ComposeChannelMessage {
 -- Compose a direct message (DM) to a specific node using PKC. The destination is
 -- the recipient node; the header channel-hash is 0; the caller supplies the
 -- injected 4-byte extra-nonce.
+-- Note there is no `requires` on key availability: a DM to a peer whose public key
+-- we lack is *rejected*, not refused entry. A precondition would make the request
+-- vanish with no observable outcome, and the caller could not tell "sent" from
+-- "silently dropped". EncryptOrRejectMessage below produces missing_pkc_key.
 rule ComposeDirectMessage {
     when: SendDirect(recipient, portnum, payload_length, want_ack, packet_id, hop_limit, extra_nonce)
-    requires: local.keys.has_private_key
     requires: hop_limit <= mesh/config.hop_max
     requires: not recipient.is_broadcast
     ensures:
@@ -127,19 +132,28 @@ rule ComposeDirectMessage {
         -- key, SHA-256 of the shared secret, then AES-256-CCM. See crypto.allium.
 }
 
--- Encrypt a queued message, or reject it if the assembled frame would exceed the
+-- Encrypt a queued message, or reject it: for PKC, if the key material needed is
+-- not available; for either scheme, if the assembled frame would exceed the
 -- 255-byte LoRa maximum. Sending MUST fail rather than truncate or fragment.
 --
 -- Channel (symmetric / cleartext) payloads are length-preserving, so the frame is
 -- header (16) + plaintext and the plaintext must be <= 239 bytes. A PKC direct
 -- message adds 12 bytes of overhead (8-byte auth tag + 4-byte extra-nonce), so
 -- its plaintext Data must be <= 227 bytes.
+--
+-- The key check precedes the size check: without a key there is nothing to
+-- encrypt, so its absence is the more fundamental failure and the more useful
+-- diagnostic. A message can be both unkeyed and oversize; missing_pkc_key wins.
 rule EncryptOrRejectMessage {
     when: message: OutboundMessage.created
     requires: message.status = queued
+    let peer = local.peer_key(message.packet.to)
     ensures:
         if message.scheme = pkc:
-            if message.plaintext_length <= mesh/config.max_pkc_plaintext_bytes:
+            if not message.sender.keys.has_private_key or peer = null:
+                message.status = rejected
+                message.rejection = missing_pkc_key
+            else if message.plaintext_length <= mesh/config.max_pkc_plaintext_bytes:
                 message.status = encrypted
             else:
                 message.status = rejected
@@ -150,6 +164,13 @@ rule EncryptOrRejectMessage {
             else:
                 message.status = rejected
                 message.rejection = oversize
+    @guidance
+        -- Both halves of missing_pkc_key are real and distinct in practice: this
+        -- node may have no private key of its own (unprovisioned), or may simply
+        -- never have been told the recipient's public key. Neither is recoverable
+        -- inside this library — the application must provision a keypair or supply
+        -- the peer key — so both surface as one rejection rather than an error the
+        -- caller could retry.
 }
 
 -- Emit the on-air frame once a message is encrypted: the 16-byte header followed
@@ -240,4 +261,17 @@ surface MessageSending {
     @guarantee SansIoInputs
         -- The packet id and PKC extra-nonce are supplied by the caller; the
         -- library never reads a clock or a global RNG to produce them.
+
+    @guarantee UnkeyedDirectSendsAreRejected
+        -- A direct message is never sent unencrypted as a fallback. If this node
+        -- has no private key, or no public key is available for the recipient, the
+        -- send is rejected with missing_pkc_key. This matches the firmware, which
+        -- refuses to downgrade a PKC direct message to channel encryption.
+
+    @guidance
+        -- Peer public keys are an input, not something this library discovers: it
+        -- neither parses NODEINFO_APP nor keeps a node database. The application
+        -- must populate mesh/LocalNode.peer_keys for any peer it wants to DM, and
+        -- owns the question of whether a given key genuinely belongs to that node —
+        -- a question the mesh itself does not answer (see domain.allium PeerKey).
 }

@@ -6,15 +6,16 @@
 -- (length = frame length - 16). Select decryption:
 --   * if the header channel-hash is 0, the frame is addressed to us, and the
 --     ciphertext is larger than the 12-byte PKC overhead, attempt a PKC decrypt
---     with our private key and the sender's public key;
+--     with our private key and the sender's public key — the latter obtained from
+--     the application-supplied peer-key port, since the frame does not carry it;
 --   * otherwise find the channel whose hash matches the header byte and AES-CTR
 --     decrypt.
 -- Deserialize the plaintext into a Data message and deliver its (PortNum, payload)
 -- to the application.
 --
 -- A node does not deliver packets it cannot decrypt, nor packets not addressed to
--- it or one of its channels; discarded frames record a reason (not_addressed vs
--- undecryptable) observable via FrameDiagnostics.
+-- it or one of its channels; discarded frames record a reason (not_addressed,
+-- undecryptable, or unknown_sender_key) observable via FrameDiagnostics.
 --
 -- Listen window: the sans-io core owns no timer. When the node listens and for how
 -- long is a device/transport-layer decision, intentionally out of scope here; the
@@ -47,6 +48,12 @@ enum DiscardReason {
     -- The frame was addressed to us / a matching channel, but decryption failed:
     -- no matching channel key decoded it, or the PKC auth tag did not verify.
     undecryptable
+    -- The frame looked like a PKC direct message to us, but no public key is
+    -- available for the sender, so the shared secret cannot be derived and the
+    -- frame cannot even be attempted. Distinct from `undecryptable` because the
+    -- remedy is different and actionable: the application must supply that peer's
+    -- key (see mesh/PeerKey). Nothing about the frame itself is wrong.
+    unknown_sender_key
 }
 
 ------------------------------------------------------------
@@ -118,12 +125,18 @@ rule ClassifyInboundFrame {
     when: frame: InboundFrame.created
     requires: frame.status = received
     let decoding = decoding_channel(local, frame)
+    let sender_key = local.peer_key(frame.header.from)
     ensures:
         if frame.header.channel_hash = mesh/config.pkc_channel_hash
             and frame.is_for_us
             and frame.ciphertext_length > mesh/config.pkc_overhead_bytes:
-            -- PKC direct message: decrypt succeeds only if the auth tag verifies.
-            if pkc_decrypts(local, frame):
+            -- PKC direct message. Deriving the shared secret needs the *sender's*
+            -- public key, which the frame does not carry, so an unknown sender is
+            -- reported separately from a frame that failed to authenticate.
+            if sender_key = null:
+                frame.status = discarded
+                frame.discard_reason = unknown_sender_key
+            else if pkc_decrypts(local, frame):
                 frame.status = decrypted
                 frame.scheme = pkc
                 frame.received_portnum = decode_portnum(frame)
@@ -156,6 +169,16 @@ rule ClassifyInboundFrame {
         -- uses X25519 ECDH (our private key + the sender's public key), SHA-256,
         -- then AES-256-CCM with an 8-byte auth tag; a frame whose tag fails to
         -- verify is undecryptable.
+        --
+        -- The sender's public key comes from `local.peer_key(header.from)`, the
+        -- application-supplied port — it is NOT on the wire, and this library never
+        -- learns it. Note the ordering consequence: `header.from` on an inbound PKC
+        -- frame is unauthenticated at the point the key is looked up, so the lookup
+        -- is a *hint*. Authentication happens only when the CCM tag verifies, which
+        -- is also what confirms the sender really holds the matching private key. A
+        -- frame claiming to be from a peer whose key we hold, but not encrypted to
+        -- that pair, is `undecryptable` — indistinguishable from corruption, and
+        -- correctly so.
 }
 
 -- Deliver a decrypted frame's payload to the application.

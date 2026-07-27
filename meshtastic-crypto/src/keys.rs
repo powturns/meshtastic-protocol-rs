@@ -124,9 +124,41 @@ impl PublicKey {
     }
 }
 
-impl From<[u8; 32]> for PublicKey {
-    fn from(b: [u8; 32]) -> Self {
-        Self(b)
+impl TryFrom<[u8; 32]> for PublicKey {
+    type Error = KeyError;
+
+    /// Validates a peer public key.
+    ///
+    /// There is deliberately no infallible `From<[u8; 32]>`: a peer key normally
+    /// arrives from outside — over the mesh, from a config blob, from a key store —
+    /// and every construction path should be forced through this check so an
+    /// unusable key is rejected where it enters rather than deep inside a cipher.
+    ///
+    /// # Errors
+    /// [`KeyError::WeakPublicKey`] if the key is all zeros. An all-zero `u`
+    /// coordinate has order 1, so X25519 against it yields an all-zero shared
+    /// secret for *any* private key — it carries no peer contribution at all and is
+    /// the canonical non-contributory value.
+    ///
+    /// # What this does not check
+    /// This is an early filter, not the complete small-order test. The other
+    /// low-order points are not enumerated here, on purpose: the table is easy to
+    /// mistype, and a wrong entry would reject a legitimate key and break interop —
+    /// a worse failure than the one being prevented. Checking them properly needs
+    /// curve arithmetic, which the default build deliberately has no dependency for.
+    ///
+    /// The complete check lives where it can be done without a table:
+    /// [`crate::DirectCipher`] rejects an all-zero *shared secret*, which catches
+    /// every small-order peer key including the order-8 ones, because the clamped
+    /// X25519 scalar is always a multiple of the cofactor. So a low-order key that
+    /// slips past here still cannot produce a session key — it fails as
+    /// [`crate::DirectError::WeakPublicKey`] at first use.
+    fn try_from(bytes: [u8; 32]) -> Result<Self, KeyError> {
+        // Non-short-circuiting, to keep the check independent of the byte values.
+        if bytes.iter().fold(0u8, |acc, &b| acc | b) == 0 {
+            return Err(KeyError::WeakPublicKey);
+        }
+        Ok(Self(bytes))
     }
 }
 
@@ -134,10 +166,12 @@ impl TryFrom<&[u8]> for PublicKey {
     type Error = KeyError;
 
     /// # Errors
-    /// [`KeyError::InvalidKeyLength`] unless the slice is exactly 32 bytes.
+    /// [`KeyError::InvalidKeyLength`] unless the slice is exactly 32 bytes, or
+    /// [`KeyError::WeakPublicKey`] if those bytes are all zero — see
+    /// [`PublicKey::try_from`](TryFrom<[u8; 32]>::try_from).
     fn try_from(s: &[u8]) -> Result<Self, KeyError> {
         let arr: [u8; 32] = s.try_into().map_err(|_| KeyError::InvalidKeyLength)?;
-        Ok(Self(arr))
+        Self::try_from(arr)
     }
 }
 
