@@ -103,7 +103,25 @@ Consequences for this crate:
   types for `descriptor.proto` itself, which cannot compile (`DescriptorProto` is
   recursive and `heapless::Vec` cannot box it).
 - The proto set uses `oneof` heavily and **no `map` fields** — no map-container
-  configuration is needed.
+  configuration is needed. Every file is **proto3** (26 of them); there is no
+  proto2 in the set, so explicit field presence always means the `optional`
+  keyword (`proto3_optional`).
+- **The generated types honour the *Derives* convention below**, which takes real
+  work because micropb fights it. `no_debug_impl` strips `Debug` from messages and
+  oneof enums only; it is hardcoded on hazzer bitfields and proto-enum newtypes, so
+  those keep an unconditional `Debug` and must **not** receive a second derive —
+  that is an E0119 error, not a warning. `build.rs` therefore applies
+  `defmt::Format` at the root and adds gated `Debug` per message/oneof path,
+  resetting hazzers and nested enums afterwards (a message's `type_attributes`
+  propagate to the types nested inside it). Predicting which messages get a hazzer
+  mirrors a decision internal to micropb; both failure directions are build
+  failures, so the guess is checked rather than trusted — too eager gives an
+  "unused configuration path" warning, too narrow gives E0119 under
+  `--features debug`.
+- **`build.rs` filters micropb's warnings** through `Generator::with_warning_callback`
+  to drop the ~250-line "Disable Debug for …" reverse-propagation chorus. Filter by
+  exact prefix and never mute the callback: the "unused configuration path" warning
+  travels the same channel and is the invariant above.
 - micropb makes no panic-free guarantee, so the *Panics* rules below apply with
   full force to any hand-written code around the generated module.
 

@@ -13,7 +13,11 @@ micropb = { version = "0.6.0", default-features = false, features = [
 	"enable-64bit",
 	"container-heapless-0-9",
 ] }
-heapless = "0.9"
+heapless = { version = "0.9", default-features = false }
+
+# Only linked by the `defmt` feature; the generated types derive `defmt::Format`
+# so a firmware can log protocol messages on target.
+defmt = { version = "1", optional = true }
 
 [build-dependencies]
 micropb-gen = "0.6.0"
@@ -23,5 +27,26 @@ prost = "0.14.4"
 prost-types = "0.14.4"
 protox = "0.9.1"
 
+[dev-dependencies]
+# Self dev-dependency: turns on `debug` for the dev graph only, so the integration
+# tests can format the generated types. The `test` cfg in the derive gate does NOT
+# cover this case — the generated code is `include!`d into the *library*, which an
+# integration test links as a normal dependency compiled without `cfg(test)`.
+# Dev-dependencies never reach a downstream binary, so the shipping build is
+# unaffected.
+meshtastic-proto = { path = ".", features = ["debug"] }
+
 [features]
 default = []
+# Derive `Debug` on the generated types. Additive: adds derives, not dependencies.
+#
+# Off by default because it is a *use-site* cost, not a link cost: an unused
+# `Debug` impl is dead-code-eliminated, but formatting one `MeshPacket` pulls in
+# `core::fmt` and every field's formatter. Measured on thumbv7em-none-eabihf
+# (opt-level="z", fat LTO): a single `{:?}` took the binary from 10,212 to 29,143
+# bytes, +177%. Keeping it opt-in means a firmware author can *choose* to pay that.
+debug = []
+# Derive `defmt::Format` on the generated types, for logging on target where
+# `core::fmt` is not affordable. Requires heapless's matching impls.
+defmt = ["dep:defmt", "heapless/defmt"]
+std = ["debug"]

@@ -193,6 +193,129 @@ fn compile_fdset(include: &str, protos: &[&str]) -> FileDescriptorSet {
     fds
 }
 
+/// Collects the micropb config paths of every generated **message** and **oneof**
+/// in `package`.
+///
+/// These are exactly the types for which `no_debug_impl` suppresses micropb's
+/// unconditional `Debug` derive — messages via the config, oneof enums because
+/// micropb forces the same flag internally — and therefore exactly the types that
+/// need a feature-gated `Debug` put back.
+///
+/// Hazzer structs and proto-enum newtypes are deliberately *absent*: micropb
+/// derives `Debug` on those unconditionally regardless of the config, and
+/// re-deriving it is a hard error (E0119). Their `Debug` is also the cheap kind — a
+/// one-byte bitfield and an `i32` — whereas the expensive one, a message recursing
+/// into its 233-byte payload, is what this gating exists to remove.
+///
+/// Synthetic oneofs (how proto3 encodes `optional`) are skipped: micropb lowers
+/// those to plain optional fields, so configuring one would raise an "unused
+/// configuration path" warning and break the zero-warning invariant.
+pub fn derive_paths(fds: &FileDescriptorSet, package: &str) -> DerivePaths {
+    fn walk(msg: &DescriptorProto, path: &mut Vec<String>, package: &str, out: &mut DerivePaths) {
+        if msg.options.as_ref().and_then(|o| o.map_entry) == Some(true) {
+            return;
+        }
+        path.push(msg.name().to_string());
+        let prefix = format!(".{package}.{}", path.join("."));
+        out.debuggable.push(prefix.clone());
+
+        for (idx, oneof) in msg.oneof_decl.iter().enumerate() {
+            let idx = i32::try_from(idx).expect("oneof count fits in i32");
+            // A synthetic oneof wraps exactly one `proto3_optional` field.
+            let synthetic = msg
+                .field
+                .iter()
+                .filter(|f| f.oneof_index == Some(idx))
+                .all(prost_types::FieldDescriptorProto::proto3_optional);
+            if !synthetic {
+                out.debuggable.push(format!("{prefix}.{}", oneof.name()));
+            }
+        }
+
+        // A message's attributes propagate down to the types nested inside it, so
+        // its hazzer and nested enums must be reset explicitly.
+        //
+        // Only emit the `._has` path when a hazzer will actually be generated;
+        // configuring a path micropb never emits raises an "unused configuration
+        // path" warning, and a build with zero of those is the invariant proving
+        // every path here matches a real generated type.
+        if has_hazzer(msg) {
+            out.plain.push(format!("{prefix}._has"));
+        }
+        for en in &msg.enum_type {
+            out.plain.push(format!("{prefix}.{}", en.name()));
+        }
+
+        for nested in &msg.nested_type {
+            walk(nested, path, package, out);
+        }
+        path.pop();
+    }
+
+    let mut out = DerivePaths::default();
+    for file in &fds.file {
+        if file.package() != package {
+            continue;
+        }
+        for en in &file.enum_type {
+            out.plain.push(format!(".{package}.{}", en.name()));
+        }
+        for msg in &file.message_type {
+            walk(msg, &mut Vec::new(), package, &mut out);
+        }
+    }
+    out
+}
+
+/// Whether micropb will emit a `_Hazzer` presence bitfield for `msg`.
+///
+/// micropb tracks presence in a bitfield for any **singular** field that has
+/// presence to track, which in this proto3-only set means either:
+///
+/// * the `optional` keyword on a scalar (`proto3_optional`), or
+/// * a message-typed field — with no allocator there is no `Option<Box<T>>` to
+///   represent absence, so the sub-message is stored inline and its presence
+///   recorded in the bitfield. micropb's own doc comment on the generated struct
+///   says as much: "tracking presence of optional *and message* fields".
+///
+/// Repeated fields carry their own length, and fields belonging to a real `oneof`
+/// live in the oneof enum, so neither needs a bit.
+///
+/// This mirrors a decision made inside `micropb-gen` rather than reading it, so it
+/// could drift if micropb changes that choice. The drift is *detected*, not silent:
+/// predicting a hazzer that is not generated raises an "unused configuration path"
+/// warning, and failing to predict one is an E0119 duplicate-`Debug` error under
+/// `--features debug`. Both are build failures under the workspace gates.
+fn has_hazzer(msg: &DescriptorProto) -> bool {
+    msg.field.iter().any(|f| {
+        if f.label() == Label::Repeated {
+            return false;
+        }
+        // Fields of a real (non-synthetic) oneof are represented by the oneof enum.
+        if let Some(idx) = f.oneof_index {
+            let synthetic = msg
+                .field
+                .iter()
+                .filter(|g| g.oneof_index == Some(idx))
+                .all(prost_types::FieldDescriptorProto::proto3_optional);
+            if !synthetic {
+                return false;
+            }
+        }
+        f.proto3_optional() || matches!(f.r#type(), Type::Message | Type::Group)
+    })
+}
+
+/// Generated types split by whether micropb's unconditional `Debug` was removed.
+#[derive(Default)]
+pub struct DerivePaths {
+    /// Messages and oneof enums — `Debug` was stripped, so gate it back on.
+    pub debuggable: Vec<String>,
+    /// Hazzers and proto-enum newtypes — `Debug` is unconditional and immovable,
+    /// so these must *not* receive a second derive.
+    pub plain: Vec<String>,
+}
+
 /// Flatten a descriptor set into a field list.
 ///
 /// Only messages in `package` are kept (imported files such as the well-known
