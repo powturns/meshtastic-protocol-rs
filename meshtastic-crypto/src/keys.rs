@@ -1,0 +1,282 @@
+//! Value types for the crypto API: node/packet identifiers and key material.
+//!
+//! Secret-bearing types (`PrivateKey`, `ChannelKey`, `AesKey`) are deliberately
+//! **not** `Copy`, have **no** derived `PartialEq`, zeroize on drop, and print
+//! redacted — so key bytes are neither scattered across the stack nor leaked
+//! through logs.
+
+use zeroize::Zeroize;
+
+use crate::error::KeyError;
+
+/// A Meshtastic node address (`NodeNum` on the wire).
+///
+/// This is the *originating* sender for crypto purposes; it is mixed into the
+/// AES nonce so ciphertext is bound to its origin.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct NodeNum(pub u32);
+
+impl From<u32> for NodeNum {
+    fn from(v: u32) -> Self {
+        Self(v)
+    }
+}
+
+/// A per-packet identifier. Mixed into the AES nonce; MUST be unique per
+/// `(channel key, sender)` — see the nonce-reuse contract on the cipher types.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PacketId(pub u32);
+
+impl From<u32> for PacketId {
+    fn from(v: u32) -> Self {
+        Self(v)
+    }
+}
+
+/// The random 32-bit extra-nonce appended to a PKC direct message.
+///
+/// MUST be a fresh CSPRNG value per message (never `0`, never a counter). With
+/// the `rng` feature, use `ExtraNonce::random` rather than constructing by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ExtraNonce(pub u32);
+
+impl From<u32> for ExtraNonce {
+    fn from(v: u32) -> Self {
+        Self(v)
+    }
+}
+
+#[cfg(feature = "rng")]
+impl ExtraNonce {
+    /// Draws a fresh extra-nonce from a caller-provided RNG.
+    ///
+    /// The core is otherwise RNG-free; this is a convenience so callers do not
+    /// hand-roll the (security-critical) randomness for PKC messages.
+    pub fn random<R: rand_core::RngCore>(rng: &mut R) -> Self {
+        Self(rng.next_u32())
+    }
+}
+
+/// The one-byte channel hash carried in the packet header.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ChannelHash(pub u8);
+
+/// An X25519 public key (32 bytes). Public data — safe to log and copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PublicKey([u8; 32]);
+
+impl PublicKey {
+    /// Returns the raw 32 public-key bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for PublicKey {
+    fn from(b: [u8; 32]) -> Self {
+        Self(b)
+    }
+}
+
+impl TryFrom<&[u8]> for PublicKey {
+    type Error = KeyError;
+
+    /// # Errors
+    /// [`KeyError::InvalidKeyLength`] unless the slice is exactly 32 bytes.
+    fn try_from(s: &[u8]) -> Result<Self, KeyError> {
+        let arr: [u8; 32] = s.try_into().map_err(|_| KeyError::InvalidKeyLength)?;
+        Ok(Self(arr))
+    }
+}
+
+/// An X25519 private (static) key (32 bytes). Secret: not `Copy`, zeroized on
+/// drop, redacted in `Debug`/`defmt`.
+#[derive(Clone)]
+pub struct PrivateKey([u8; 32]);
+
+impl PrivateKey {
+    /// Returns the raw 32 private-key bytes (for handing to the key-agreement
+    /// backend). Treat the result as secret.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for PrivateKey {
+    fn from(b: [u8; 32]) -> Self {
+        Self(b)
+    }
+}
+
+impl TryFrom<&[u8]> for PrivateKey {
+    type Error = KeyError;
+
+    /// # Errors
+    /// [`KeyError::InvalidKeyLength`] unless the slice is exactly 32 bytes.
+    fn try_from(s: &[u8]) -> Result<Self, KeyError> {
+        let arr: [u8; 32] = s.try_into().map_err(|_| KeyError::InvalidKeyLength)?;
+        Ok(Self(arr))
+    }
+}
+
+impl Zeroize for PrivateKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl core::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PrivateKey(<redacted>)")
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for PrivateKey {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "PrivateKey(<redacted>)");
+    }
+}
+
+/// A live AES key handed to the channel cipher backend. Secret.
+///
+/// Distinct from [`ChannelKey`]: this is always a concrete 128- or 256-bit key
+/// (never cleartext), obtained via `TryFrom<&ChannelKey>`.
+#[derive(Clone)]
+pub enum AesKey {
+    /// AES-128 key.
+    Aes128([u8; 16]),
+    /// AES-256 key.
+    Aes256([u8; 32]),
+}
+
+impl Zeroize for AesKey {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Aes128(k) => k.zeroize(),
+            Self::Aes256(k) => k.zeroize(),
+        }
+    }
+}
+
+impl Drop for AesKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl core::fmt::Debug for AesKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Aes128(_) => f.write_str("AesKey::Aes128(<redacted>)"),
+            Self::Aes256(_) => f.write_str("AesKey::Aes256(<redacted>)"),
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for AesKey {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        match self {
+            Self::Aes128(_) => defmt::write!(f, "AesKey::Aes128(<redacted>)"),
+            Self::Aes256(_) => defmt::write!(f, "AesKey::Aes256(<redacted>)"),
+        }
+    }
+}
+
+/// A configured channel key, encoding the only valid states: cleartext (no
+/// encryption), AES-128, or AES-256. Secret.
+///
+/// Build one with [`crate::expand_psk`]. `Cleartext` means the channel sends
+/// **plaintext** — a deliberately explicit state so it cannot happen by accident.
+#[derive(Clone)]
+pub enum ChannelKey {
+    /// No encryption: payloads are transmitted in the clear.
+    Cleartext,
+    /// AES-128 channel key.
+    Aes128([u8; 16]),
+    /// AES-256 channel key.
+    Aes256([u8; 32]),
+}
+
+impl Zeroize for ChannelKey {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Cleartext => {}
+            Self::Aes128(k) => k.zeroize(),
+            Self::Aes256(k) => k.zeroize(),
+        }
+    }
+}
+
+impl Drop for ChannelKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl core::fmt::Debug for ChannelKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Cleartext => f.write_str("ChannelKey::Cleartext"),
+            Self::Aes128(_) => f.write_str("ChannelKey::Aes128(<redacted>)"),
+            Self::Aes256(_) => f.write_str("ChannelKey::Aes256(<redacted>)"),
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for ChannelKey {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        match self {
+            Self::Cleartext => defmt::write!(f, "ChannelKey::Cleartext"),
+            Self::Aes128(_) => defmt::write!(f, "ChannelKey::Aes128(<redacted>)"),
+            Self::Aes256(_) => defmt::write!(f, "ChannelKey::Aes256(<redacted>)"),
+        }
+    }
+}
+
+impl TryFrom<&ChannelKey> for AesKey {
+    type Error = Cleartext;
+
+    /// Extracts the live AES key, or reports that the channel is cleartext.
+    ///
+    /// # Errors
+    /// Returns [`Cleartext`] when the channel key disables encryption — the
+    /// caller should then skip encryption entirely rather than treat it as a key.
+    fn try_from(key: &ChannelKey) -> Result<Self, Cleartext> {
+        match key {
+            ChannelKey::Cleartext => Err(Cleartext),
+            ChannelKey::Aes128(k) => Ok(Self::Aes128(*k)),
+            ChannelKey::Aes256(k) => Ok(Self::Aes256(*k)),
+        }
+    }
+}
+
+/// Marker returned by `AesKey::try_from(&ChannelKey)` when the channel is
+/// configured for cleartext (no encryption).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Cleartext;

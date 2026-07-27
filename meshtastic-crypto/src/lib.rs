@@ -1,0 +1,70 @@
+//! Meshtastic packet cryptography.
+//!
+//! Two schemes, each behind its own per-operation backend trait so a hardware
+//! crypto peripheral can be plugged in:
+//!
+//! * **Channel (group) messages** — AES-CTR (128 or 256), unauthenticated and
+//!   length-preserving, keyed by the channel pre-shared key. See
+//!   [`ChannelCipher`], [`expand_psk`], [`channel_hash`].
+//! * **Direct messages (PKC)** — X25519 ECDH → SHA-256 → AES-256-CCM (an AEAD),
+//!   adding [`PKC_OVERHEAD`] bytes. See [`DirectCipher`].
+//!
+//! This crate is **sans-io**: it performs no I/O, reads no clock, and uses no
+//! global RNG. Time-varying inputs (`packet_id`, `extra_nonce`) are supplied by
+//! the caller — see the nonce-reuse contract on [`DirectCipher::encrypt`].
+//!
+//! The default build is `no_std` + no-alloc and pulls in **no** cryptography
+//! crates: it contains only the trait definitions and value types. Enable the
+//! `software` feature for a ready-made [`SoftwareCrypto`] backend built on vetted
+//! RustCrypto crates.
+//!
+//! `Debug`, `Display` and `core::error::Error` on the error types all follow the
+//! additive `debug` feature (implied by `std`), so the default firmware build
+//! carries none of them — on target, diagnostics go through `defmt` instead.
+#![no_std]
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
+
+mod adapter;
+mod channel;
+mod direct;
+mod error;
+mod keys;
+mod nonce;
+#[cfg(feature = "pkc")]
+mod software;
+mod traits;
+
+pub use adapter::BlockCtr;
+pub use channel::{ChannelCipher, channel_hash, expand_psk};
+#[cfg(feature = "software")]
+pub use direct::SoftwareDirectCipher;
+pub use direct::{DirectCipher, DirectResult};
+pub use error::{AeadError, ChannelError, DirectError, KeyError, PayloadTooLong};
+pub use keys::{
+    AesKey, ChannelHash, ChannelKey, Cleartext, ExtraNonce, NodeNum, PacketId, PrivateKey,
+    PublicKey,
+};
+pub use traits::{AeadBackend, BlockCipherEnc, ChannelCipherBackend, KeyAgreement, Sha256Backend};
+
+#[cfg(feature = "pkc")]
+pub use software::SoftwareCrypto;
+
+/// Maximum channel-message plaintext that fits a single LoRa frame.
+///
+/// Derivation: LoRa max payload (255) − 16-byte packet header = 239. Channel
+/// (AES-CTR) encryption is length-preserving, so the plaintext bound equals the
+/// ciphertext bound. The frame-budget itself is enforced by the wire layer; this
+/// constant is exported as a documentation aid.
+pub const MAX_CHANNEL_PLAINTEXT: usize = 239;
+
+/// Maximum direct-message (PKC) plaintext that fits a single LoRa frame.
+///
+/// Derivation: 239 usable payload bytes − [`PKC_OVERHEAD`] (12) = 227.
+pub const MAX_PKC_PLAINTEXT: usize = 227;
+
+/// Byte overhead added by PKC (direct-message) encryption.
+///
+/// An 8-byte AES-CCM authentication tag plus a 4-byte little-endian extra-nonce,
+/// appended after the ciphertext.
+pub const PKC_OVERHEAD: usize = 12;

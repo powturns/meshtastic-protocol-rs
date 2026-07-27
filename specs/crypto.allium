@@ -1,0 +1,140 @@
+-- allium: 3
+--
+-- Meshtastic native LoRa node — cryptographic constraints (MVP).
+--
+-- This file captures the requirements on the two encryption schemes:
+--   * Channel (symmetric) encryption: AES-CTR keyed by the channel PSK.
+--   * Direct-message (PKC) encryption: X25519 ECDH + SHA-256 + AES-256-CCM.
+--
+-- The byte-exact layouts (CTR nonce construction, PSK expansion, channel-hash
+-- folding) are implementation obligations expressed as contract invariants, since
+-- they constrain a codec's behaviour rather than any stored entity state. The
+-- numeric bounds that ARE properties of entity state (key lengths, channel-hash
+-- range) are expressed as expression-bearing invariants.
+
+use "./domain.allium" as mesh
+
+------------------------------------------------------------
+-- Contracts
+------------------------------------------------------------
+
+-- The symmetric channel cipher. A zero-length key means the payload is
+-- transmitted cleartext (the encrypt/decrypt operations are identity). A 16-byte
+-- key selects AES-128; a 32-byte key selects AES-256.
+contract ChannelCipher {
+    encrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, plaintext: ByteArray) -> ByteArray
+    decrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, ciphertext: ByteArray) -> ByteArray
+
+    @invariant AesVariantSelection
+        -- A 16-byte key selects AES-128; a 32-byte key selects AES-256. A
+        -- zero-length key means no encryption (cleartext passthrough).
+
+    @invariant CtrNonceLayout
+        -- The 16-byte AES-CTR nonce is: the packet id as a little-endian u64 in
+        -- bytes 0-7, the sender NodeNum as a little-endian u32 in bytes 8-11, and
+        -- the block counter in bytes 12-15 starting at 0.
+
+    @invariant LengthPreserving
+        -- AES-CTR (and cleartext passthrough) is length-preserving: the
+        -- ciphertext is exactly as long as the plaintext. This is why a channel
+        -- frame's size budget is header (16) + plaintext.
+
+    @invariant Roundtrip
+        -- decrypt(key, id, sender, encrypt(key, id, sender, p)) = p for a key and
+        -- nonce inputs matching those used to encrypt.
+}
+
+-- Derivation of a usable channel key from a configured PSK, and of the 1-byte
+-- channel hash. These are pure functions of the channel's name and PSK.
+contract ChannelKeyDerivation {
+    expand_psk: (psk: ByteArray) -> mesh/ChannelKey
+    channel_hash: (name: ByteArray, psk: ByteArray) -> Integer
+
+    @invariant DefaultKeyExpansion
+        -- The default PSK "AQ==" is the single byte 0x01, which expands to a fixed
+        -- 16-byte default key.
+
+    @invariant SingleBytePskIsIndex
+        -- A single-byte PSK is an index N: take the fixed default key and add
+        -- (N - 1) to its last byte.
+
+    @invariant ShortPskZeroPadded
+        -- A PSK shorter than 16 (or 32) bytes and longer than one byte is
+        -- zero-padded up to 16 or 32 bytes.
+
+    @invariant ChannelHashFold
+        -- The 1-byte channel hash is XOR-fold(name bytes) XOR XOR-fold(PSK bytes).
+}
+
+-- The direct-message public-key cipher (PKC).
+contract DirectMessageCipher {
+    encrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, extra_nonce: Integer, plaintext: ByteArray) -> ByteArray
+    decrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, ciphertext: ByteArray) -> ByteArray
+
+    @invariant SharedSecret
+        -- The shared secret is X25519 ECDH between the sender's private key and
+        -- the recipient's public key, hashed with SHA-256 to derive the AES-256
+        -- key.
+
+    @invariant CcmTagAndExtraNonce
+        -- AES-256-CCM produces an 8-byte auth tag; a 4-byte random extra-nonce is
+        -- appended after the tag. Total PKC overhead is 12 bytes over the
+        -- plaintext.
+
+    @invariant PkcFraming
+        -- A PKC packet is marked pki_encrypted = true, carries the sender's
+        -- public key, and is sent with channel-hash 0.
+
+    @invariant AuthenticatedDecrypt
+        -- Decryption verifies the 8-byte auth tag; a frame whose tag does not
+        -- verify is rejected (not delivered).
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+-- A channel's usable key is either zero-length (cleartext), 16 bytes (AES-128) or
+-- 32 bytes (AES-256) after PSK expansion and padding. No other length is valid.
+invariant ChannelKeyLengthValid {
+    for c in mesh/Channels:
+        c.key.length_bytes = 0
+        or c.key.length_bytes = mesh/config.aes_128_key_bytes
+        or c.key.length_bytes = mesh/config.aes_256_key_bytes
+}
+
+-- The channel hash carried in the header is a single byte (0..255).
+invariant ChannelHashIsSingleByte {
+    for c in mesh/Channels:
+        c.hash >= 0 and c.hash <= 255
+}
+
+------------------------------------------------------------
+-- Actor Declarations
+------------------------------------------------------------
+
+-- The codec / crypto implementation that fulfils the cipher contracts.
+actor CryptoProvider {
+    identified_by: mesh/LocalNode where address.node_num > 0
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+-- The integration boundary between this protocol spec and the concrete crypto
+-- implementation supplied by the host. The implementation must provide the
+-- cipher and key-derivation operations honouring the contracts above.
+surface CryptoIntegration {
+    facing provider: CryptoProvider
+
+    contracts:
+        demands ChannelCipher
+        demands ChannelKeyDerivation
+        demands DirectMessageCipher
+
+    @guarantee SansIoCrypto
+        -- All cipher inputs (keys, packet id, sender, extra-nonce) are supplied by
+        -- the caller. The crypto layer reads no clock and no global RNG; the
+        -- 4-byte PKC extra-nonce is an injected input.
+}

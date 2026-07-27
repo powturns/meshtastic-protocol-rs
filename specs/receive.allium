@@ -1,0 +1,277 @@
+-- allium: 3
+--
+-- Meshtastic native LoRa node — receive flow (MVP).
+--
+-- Receiving a message: parse the 16-byte header; the remainder is ciphertext
+-- (length = frame length - 16). Select decryption:
+--   * if the header channel-hash is 0, the frame is addressed to us, and the
+--     ciphertext is larger than the 12-byte PKC overhead, attempt a PKC decrypt
+--     with our private key and the sender's public key;
+--   * otherwise find the channel whose hash matches the header byte and AES-CTR
+--     decrypt.
+-- Deserialize the plaintext into a Data message and deliver its (PortNum, payload)
+-- to the application.
+--
+-- A node does not deliver packets it cannot decrypt, nor packets not addressed to
+-- it or one of its channels; discarded frames record a reason (not_addressed vs
+-- undecryptable) observable via FrameDiagnostics.
+--
+-- Listen window: the sans-io core owns no timer. When the node listens and for how
+-- long is a device/transport-layer decision, intentionally out of scope here; the
+-- transport pushes captured frames in via RadioFrameReceived.
+--
+-- Channel-hash collisions: a 1-byte hash can match more than one configured
+-- channel, so on receive the node tries decryption + decode against each matching
+-- channel in configured order and accepts the first that decodes.
+
+use "./domain.allium" as mesh
+
+------------------------------------------------------------
+-- Given
+------------------------------------------------------------
+
+given {
+    local: mesh/LocalNode
+}
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- Why a received frame was discarded rather than delivered. Surfaced for
+-- diagnostics so the two cases are observably distinct.
+enum DiscardReason {
+    -- The frame was not addressed to this node and did not arrive on any channel
+    -- this node participates in.
+    not_addressed
+    -- The frame was addressed to us / a matching channel, but decryption failed:
+    -- no matching channel key decoded it, or the PKC auth tag did not verify.
+    undecryptable
+}
+
+------------------------------------------------------------
+-- Entities and Variants
+------------------------------------------------------------
+
+-- A frame received from the radio, tracked from arrival through decryption to
+-- delivery (or discard). The header has already been parsed from the first 16
+-- bytes; ciphertext_length is the remaining byte count.
+entity InboundFrame {
+    receiver: mesh/LocalNode
+    header: mesh/FrameHeader
+    ciphertext_length: Integer
+
+    -- Selected once the frame is classified.
+    scheme: mesh/EncryptionScheme when status = decrypted | delivered
+    -- The channel whose hash matched (absent for a PKC direct message).
+    channel: mesh/Channel? when status = decrypted | delivered
+
+    status: received | decrypted | delivered | discarded
+
+    -- The decoded application payload, available once decrypted.
+    received_portnum: mesh/PortNum when status = decrypted | delivered
+    received_payload_length: Integer when status = decrypted | delivered
+
+    -- Why the frame was discarded. Present only in the discarded state.
+    discard_reason: DiscardReason when status = discarded
+
+    transitions status {
+        received -> decrypted
+        received -> discarded
+        decrypted -> delivered
+        terminal: delivered, discarded
+    }
+
+    -- Derived: the frame targets this node specifically.
+    is_for_us: header.to.node_num = receiver.address.node_num
+    -- Derived: the frame targets the all-nodes broadcast address.
+    is_broadcast: header.to.is_broadcast
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+-- The radio hands the node a parsed frame during a listen window. Record it for
+-- classification. next_hop and relay_node in the header are ignored by this leaf
+-- node.
+rule ReceiveFrame {
+    when: RadioFrameReceived(header, ciphertext_length)
+    ensures:
+        InboundFrame.created(
+            receiver: local,
+            header: header,
+            ciphertext_length: ciphertext_length,
+            status: received
+        )
+}
+
+-- Classify a received frame: decrypt and decode it, or discard it with a reason.
+--
+-- A channel-hash of 0 with the frame addressed to us and a ciphertext larger than
+-- the PKC overhead is a PKC direct message. Otherwise, if the frame is for us or
+-- broadcast and at least one of our channels' hashes matches the header byte, it
+-- is a channel message. Anything else was never for us: discarded as
+-- not_addressed. A frame that WAS for us / a matching channel but that fails to
+-- decrypt is discarded as undecryptable.
+rule ClassifyInboundFrame {
+    when: frame: InboundFrame.created
+    requires: frame.status = received
+    let decoding = decoding_channel(local, frame)
+    ensures:
+        if frame.header.channel_hash = mesh/config.pkc_channel_hash
+            and frame.is_for_us
+            and frame.ciphertext_length > mesh/config.pkc_overhead_bytes:
+            -- PKC direct message: decrypt succeeds only if the auth tag verifies.
+            if pkc_decrypts(local, frame):
+                frame.status = decrypted
+                frame.scheme = pkc
+                frame.received_portnum = decode_portnum(frame)
+                frame.received_payload_length = decode_payload_length(frame)
+            else:
+                frame.status = discarded
+                frame.discard_reason = undecryptable
+        else if (frame.is_for_us or frame.is_broadcast)
+            and local.channels_matching(frame.header.channel_hash).count > 0:
+            -- Channel message: try each matching channel; accept the first that
+            -- decodes. If none decode, the frame is undecryptable.
+            if decoding != null:
+                frame.status = decrypted
+                frame.channel = decoding
+                frame.scheme = if decoding.key.is_cleartext: cleartext else: channel_symmetric
+                frame.received_portnum = decode_portnum(frame)
+                frame.received_payload_length = decode_payload_length(frame)
+            else:
+                frame.status = discarded
+                frame.discard_reason = undecryptable
+        else:
+            frame.status = discarded
+            frame.discard_reason = not_addressed
+    @guidance
+        -- A 1-byte channel hash can collide, so several configured channels may
+        -- share the header byte. The node attempts decryption + Data decode against
+        -- each channel in `local.channels_matching(header.channel_hash)`, in
+        -- configured order, and accepts the first that decodes successfully;
+        -- `decoding_channel` names that winner (null if none decode). PKC decrypt
+        -- uses X25519 ECDH (our private key + the sender's public key), SHA-256,
+        -- then AES-256-CCM with an 8-byte auth tag; a frame whose tag fails to
+        -- verify is undecryptable.
+}
+
+-- Deliver a decrypted frame's payload to the application.
+rule DeliverMessage {
+    when: frame: InboundFrame.status becomes decrypted
+    requires: frame.status = decrypted
+    ensures:
+        frame.status = delivered
+        MessageReceived(
+            portnum: frame.received_portnum,
+            payload_length: frame.received_payload_length,
+            from: frame.header.from,
+            to: frame.header.to
+        )
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+-- A frame is only ever delivered if it was addressed to this node or to the
+-- broadcast address. Frames for other nodes are discarded, never delivered.
+invariant OnlyDeliverAddressedFrames {
+    for f in InboundFrames:
+        f.status in {decrypted, delivered} implies
+            f.header.to.node_num = f.receiver.address.node_num
+            or f.header.to.is_broadcast
+}
+
+-- A frame classified as a PKC direct message is addressed to this node
+-- specifically (never broadcast) and arrived on channel-hash 0.
+invariant PkcInboundIsDirectOnChannelZero {
+    for f in InboundFrames:
+        f.status in {decrypted, delivered} and f.scheme = pkc implies
+            f.is_for_us
+            and f.header.channel_hash = mesh/config.pkc_channel_hash
+}
+
+-- A delivered (or decrypted) channel frame was decrypted by a channel whose hash
+-- equals the header channel-hash. This holds even under hash collisions: the node
+-- accepts the first matching channel that decodes, and that channel's hash equals
+-- the header byte by construction of the candidate set.
+invariant DeliveredChannelFrameMatchesHash {
+    for f in InboundFrames:
+        f.status in {decrypted, delivered} and f.scheme != pkc implies
+            f.channel != null and f.channel.hash = f.header.channel_hash
+}
+
+------------------------------------------------------------
+-- Actor Declarations
+------------------------------------------------------------
+
+-- The radio / transport layer below this library, which delivers raw frames
+-- captured during a listen window.
+actor RadioTransport {
+    identified_by: mesh/LocalNode where address.node_num > 0
+}
+
+-- The application above this library, which consumes delivered messages.
+actor ReceivingApplication {
+    identified_by: mesh/LocalNode where address.node_num > 0
+}
+
+-- A consumer of receive-path diagnostics (e.g. logging / metrics on the host),
+-- which observes why frames were discarded.
+actor DiagnosticsConsumer {
+    identified_by: mesh/LocalNode where address.node_num > 0
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+-- The transport-facing boundary: the radio delivers parsed frames to the node
+-- during a listen window.
+surface FrameReception {
+    facing radio: RadioTransport
+
+    provides:
+        RadioFrameReceived(radio, header, ciphertext_length)
+
+    @guarantee UndecryptableFramesNotDelivered
+        -- Frames not addressed to this node / one of its channels, or which
+        -- cannot be decrypted, are discarded rather than delivered to the
+        -- application. The discard reason is observable via FrameDiagnostics.
+
+    @guarantee ListenWindowOwnedByTransport
+        -- The sans-io protocol core owns no timer. The RX listen-window duration
+        -- and its scheduling are entirely the device / transport layer's
+        -- responsibility and are intentionally out of scope for this core: the
+        -- transport decides when to listen and pushes each captured frame in via
+        -- RadioFrameReceived.
+}
+
+-- The application-facing view of a decrypted, delivered message.
+surface DeliveredMessages {
+    facing app: ReceivingApplication
+
+    context frame: InboundFrame where status = delivered
+
+    exposes:
+        frame.received_portnum
+        frame.received_payload_length
+        frame.header.from
+        frame.header.to
+}
+
+-- Diagnostics view of discarded frames: why each was dropped.
+surface FrameDiagnostics {
+    facing observer: DiagnosticsConsumer
+
+    context frame: InboundFrame where status = discarded
+
+    exposes:
+        frame.discard_reason
+        frame.header.from
+        frame.header.to
+        frame.header.channel_hash
+}

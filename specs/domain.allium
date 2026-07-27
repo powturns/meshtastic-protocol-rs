@@ -1,0 +1,180 @@
+-- allium: 3
+--
+-- Meshtastic native LoRa node — domain model (MVP).
+--
+-- The system under specification is a single LoRa Meshtastic *leaf* node running
+-- on a microcontroller. It can send a message to a channel (broadcast) or direct
+-- to a specific node (DM), carrying either UTF-8 text or arbitrary binary, and can
+-- briefly listen to receive messages addressed to it or one of its channels.
+--
+-- Out of scope (deliberately not modelled): node database, mesh forwarding /
+-- managed flooding / dedup, next-hop routing, and the serial/BLE PhoneAPI framing.
+--
+-- This is a sans-io library: time and randomness are injected. Packet ids and the
+-- PKC extra-nonce are therefore *inputs* to the send flow, never side effects read
+-- from a clock or global RNG.
+--
+-- The send and receive behaviours live in send.allium and receive.allium; the
+-- cryptographic constraints live in crypto.allium. This file holds the shared
+-- domain model those specs build on.
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- Application port numbers. The MVP handles two: UTF-8 text and custom binary.
+-- On the wire TEXT_MESSAGE_APP = 1, PRIVATE_APP = 256; the numeric mapping is a
+-- codec concern captured in config, not in this enum.
+enum PortNum {
+    text_message_app
+    private_app
+}
+
+-- How a packet's payload is protected on the wire.
+enum EncryptionScheme {
+    -- Symmetric AES-CTR using the channel pre-shared key.
+    channel_symmetric
+    -- No encryption: a channel whose key is zero-length sends cleartext.
+    cleartext
+    -- Public-Key Cryptography (PKC) direct message: X25519 ECDH + AES-256-CCM.
+    pkc
+}
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+-- A node address on the mesh. NodeNum is a u32 on the wire; the broadcast
+-- (all-nodes) address is 0xFFFFFFFF. Modelled as a value so addresses compare by
+-- structure.
+value NodeAddress {
+    node_num: Integer
+    -- Derived: the all-nodes broadcast address.
+    is_broadcast: node_num = 4_294_967_295
+}
+
+-- A symmetric channel key. Zero length means the channel is unencrypted.
+-- 16 bytes selects AES-128, 32 bytes selects AES-256. Shorter non-zero PSKs are
+-- zero-padded up to 16 or 32 bytes; a single-byte PSK is an index into the
+-- default key (see crypto.allium).
+value ChannelKey {
+    length_bytes: Integer
+    -- Derived: a zero-length key means cleartext.
+    is_cleartext: length_bytes = 0
+    -- Derived: key length selects the AES variant (meaningful only when encrypted).
+    is_aes_128: length_bytes = 16
+    is_aes_256: length_bytes = 32
+}
+
+-- An X25519 keypair used for direct-message (PKC) encryption. The private key is
+-- held by this node; the public key is shared with peers.
+value KeyPair {
+    has_private_key: Boolean
+    has_public_key: Boolean
+}
+
+-- The 16-byte wire header that precedes the encrypted payload. Little-endian on
+-- the wire; there is no length prefix (payload length = frame length - 16).
+value FrameHeader {
+    to: NodeAddress          -- destination NodeNum (4 bytes)
+    from: NodeAddress        -- source NodeNum (4 bytes)
+    packet_id: Integer       -- packet id (4 bytes)
+    -- flags byte: bits 0-2 hop_limit, bit 3 want_ack, bit 4 via_mqtt, bits 5-7 hop_start
+    hop_limit: Integer
+    want_ack: Boolean
+    -- via_mqtt is parsed for wire completeness (the codec must round-trip the full
+    -- flags byte) but a leaf node does not act on it.
+    via_mqtt: Boolean
+    hop_start: Integer
+    channel_hash: Integer    -- 1-byte channel hash (0 for a PKC DM)
+    next_hop: Integer        -- 0 for a leaf node
+    relay_node: Integer      -- 0 for a leaf node
+    -- Derived: hops travelled so far. Also parsed for wire completeness; a leaf
+    -- node observes but does not act on the hop count.
+    hops_travelled: hop_start - hop_limit
+}
+
+-- The application-level payload: a PortNum plus opaque bytes. Serialized and
+-- encrypted on send, decoded and delivered to the application on receive.
+value Data {
+    portnum: PortNum
+    payload_length: Integer   -- length of the byte payload
+}
+
+-- The routable unit: the logical mesh packet, independent of its on-wire
+-- encryption state. Held (as a value) by an OutboundMessage on send and produced
+-- by an InboundFrame on receive.
+value MeshPacket {
+    to: NodeAddress
+    from: NodeAddress
+    packet_id: Integer
+    hop_limit: Integer
+    want_ack: Boolean
+    channel_hash: Integer
+    data: Data
+    -- Derived: a direct message targets a specific node, not the broadcast address.
+    is_direct: not to.is_broadcast
+    is_broadcast: to.is_broadcast
+}
+
+------------------------------------------------------------
+-- Entities and Variants
+------------------------------------------------------------
+
+-- The node under specification. There is exactly one; send.allium and
+-- receive.allium bind it via a module `given` block.
+entity LocalNode {
+    address: NodeAddress
+    keys: KeyPair
+    -- The channels this node participates in.
+    channels: Channel with owner = this
+
+    -- Channels whose 1-byte hash matches a received header byte. Used during the
+    -- receive flow to select the decryption channel.
+    channels_matching(h): channels where hash = h
+}
+
+-- A configured channel this node participates in. Identified on the wire by a
+-- 1-byte hash derived from its name and PSK.
+entity Channel {
+    owner: LocalNode
+    name: String
+    key: ChannelKey
+    -- The 1-byte channel hash placed in the header so a receiver can pick the
+    -- matching channel: XOR-fold(name bytes) XOR XOR-fold(PSK bytes).
+    hash: Integer
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    -- Broadcast (all-nodes) address: 0xFFFFFFFF.
+    broadcast_address: Integer = 4_294_967_295
+
+    -- On-wire PortNum values.
+    portnum_text_message: Integer = 1
+    portnum_private_app: Integer = 256
+
+    -- LoRa physical maximum payload, wire header size, and the derived maximum
+    -- encrypted payload (255 - 16 = 239).
+    lora_max_payload_bytes: Integer = 255
+    header_size_bytes: Integer = 16
+    max_encrypted_payload_bytes: Integer = 239
+
+    -- PKC overhead: 8-byte auth tag + 4-byte random extra-nonce = 12 bytes.
+    -- Max plaintext Data for a PKC DM is 239 - 12 = 227 bytes.
+    pkc_overhead_bytes: Integer = 12
+    max_pkc_plaintext_bytes: Integer = 227
+
+    -- The header channel-hash used for PKC direct messages is 0.
+    pkc_channel_hash: Integer = 0
+
+    -- Maximum hop limit (HOP_MAX). Flag bits 0-2 hold hop_limit in range 0..7.
+    hop_max: Integer = 7
+
+    -- AES key lengths.
+    aes_128_key_bytes: Integer = 16
+    aes_256_key_bytes: Integer = 32
+}

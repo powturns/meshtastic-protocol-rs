@@ -1,10 +1,20 @@
 # CLAUDE.md
 
-Guidance for working in this repository. This is a **Rust library workspace**
-(`meshtastic-proto`, edition 2024). The rules below exist to keep all generated
-code idiomatic — Rust that reads like Rust, not C/C++/Java transliterated into
-Rust syntax. Follow them unless a rule directly conflicts with a specific,
-stated requirement.
+Guidance for working in this repository — a **Rust library workspace**
+(`meshtastic-proto`, edition 2024) targeting microcontrollers.
+
+## Baseline: the `rust-skills` skill
+
+General Rust idiom — ownership, error handling, API design, traits, naming,
+pattern matching, documentation, testing, linting, anti-patterns — lives in the
+**`rust-skills`** skill (265 rules, `own-` / `err-` / `api-` / … prefixes).
+Invoke `/rust-skills` when writing or reviewing Rust here and treat it as the
+default. This file records only what that skill does not cover or what this
+project overrides; **where the two disagree, this file wins.**
+
+`rust-skills` assumes a `std`, heap-allocating, tokio-flavoured host crate. This
+workspace is embedded-first `no_std` + no-alloc, so a specific set of its rules
+is narrowed or does not apply — see *Overrides* below.
 
 ## Project architecture: Meshtastic → pure Rust
 
@@ -86,9 +96,8 @@ Consequences for this crate:
   time (document this in the crate README / CI).
 - The proto set uses `oneof` heavily and **no `map` fields** — no map-container
   configuration is needed.
-- micropb makes no panic-free guarantee, so the *`no unwrap/expect/panic`* rules
-  above apply with full force to any hand-written code around the generated
-  module.
+- micropb makes no panic-free guarantee, so the *Panics* rules below apply with
+  full force to any hand-written code around the generated module.
 
 ## Non-negotiables
 
@@ -104,86 +113,78 @@ cargo test --workspace
   pass. Fix the underlying issue. A narrowly-scoped `#[allow]` with a comment
   explaining *why* is acceptable only when the lint is a genuine false positive.
 - **Never** leave `cargo fmt` output uncommitted — formatting is not optional.
-- **The default build is `no_std` *and* no-alloc** (see *Project architecture*).
-  Library code uses `core::` only; it must not import `std::`, and must not
-  require an allocator (no `alloc::`, `Vec`, `String`, `Box`, `bytes`, `hashbrown`)
-  on the default path. Allocation and `std` conveniences live behind additive
-  `alloc` / `std` features. Any new dependency must be verified `no_std` +
-  no-alloc before it enters default deps.
+- **The default build is `no_std` *and* no-alloc.** Library code uses `core::`
+  only; it must not import `std::`, and must not require an allocator (no
+  `alloc::`, `Vec`, `String`, `Box`, `bytes`, `hashbrown`) on the default path.
+  Allocation and `std` conveniences live behind additive `alloc` / `std`
+  features. Any new dependency must be verified `no_std` + no-alloc before it
+  enters default deps.
+- A green host `cargo test` does not prove the shipping path builds — the
+  default-feature build is what goes on the device, so keep it compiling.
 
-## Error handling
+## Overrides of `rust-skills`
 
-- **Libraries return typed errors, not strings or `Box<dyn Error>`.** Use
-  [`thiserror`] to define an `enum` error type per module/crate with
-  `#[error("...")]` messages, `#[from]` conversions, and `#[source]` on wrapped
-  causes. Do **not** pull `anyhow` into library code (it's fine in binaries,
-  examples, and tests only).
-- Propagate with the `?` operator. Do not hand-roll `match` chains that just
-  re-return errors.
+| `rust-skills` rules | This project |
+|---|---|
+| `mem-smallvec`, `mem-thinvec`, `mem-boxed-slice`, `mem-box-large-variant`, `mem-compact-string`, `mem-arena-allocator`, `mem-with-capacity`, `mem-zero-copy` (`Bytes`) | All assume a heap. Use `heapless::Vec`/`String` (or `arrayvec`) with a documented capacity — `mem-arrayvec` is the applicable rule. A large enum variant can't be boxed away: shrink it or hold it out of line. |
+| `coll-map-choice`, `coll-seq-choice`, `coll-set-membership`, `coll-binaryheap`, `perf-ahash` | `std` collections are unavailable. Use the `heapless` equivalents (`IndexMap`/`FnvIndexMap`, `Deque`, `BinaryHeap`, `IndexSet`), sized at compile time. |
+| `own-arc-shared`, `own-rc-single-thread`, `own-mutex-interior`, `own-rwlock-readers` | No `alloc`, no `std::sync` in core crates. Thread `&mut` state through the sans-io API; `Cell`/`RefCell` only where interior mutability is genuinely needed. |
+| every `async-*` rule, `test-tokio-async`, `async-tokio-fs` | Tokio-specific. Core crates are synchronous (see *Sans-io discipline*). Async exists only in `meshtastic-device`, over `embedded-hal-async` / `embedded-io-async`, and stays executor-agnostic (embassy, RTIC). |
+| `conc-rayon-par-iter`, `conc-scoped-threads`, `conc-thread-local` | No threads on target — N/A. `conc-atomic-ordering` still applies to any atomic used. |
+| `obs-tracing-over-log`, `obs-instrument-spans`, `obs-levels-filter`, `obs-library-facade` | `tracing` is not no-alloc. Use `defmt` on target; a `log`/`tracing` bridge may exist behind the `std` feature. `obs-no-sensitive-data` (never emit channel PSKs or private keys) applies with full force. |
+| `err-anyhow-app`, `err-context-chain` | `anyhow` never enters library code (binaries, examples, tests only). Library errors are `thiserror` enums with `#[from]` / `#[source]` (`err-thiserror-lib`, `err-source-chain`). |
+| `err-no-unwrap-prod`, `err-expect-bugs-only`, `anti-unwrap-abuse`, `anti-panic-expected` | Tightened — see *Panics*. |
+| `api-common-traits` | Extended and gated — see *Derives*. |
+| `api-serde-optional`, every `serde-*` rule | No serde in this workspace; the wire format is micropb-generated protobuf. Applies only to host-only tooling that genuinely needs it. |
+| `perf-io-buffering`, anything over `std::io::Read`/`Write` | Use the `embedded-io` traits instead; `std::io` adapters live behind the `std` feature. |
+| `opt-target-cpu`, `opt-pgo-profile`, `opt-simd-portable`, the skill's recommended `[profile.release]` | Tuned for a native host binary. Firmware cross-compiles favour size (`opt-level = "z"`/`"s"`), and profile/`panic` settings belong to the downstream firmware binary, not to these libraries. |
+| `unsafe-*`, `unsafe-miri-ci` | The crate root keeps `#![deny(unsafe_code)]`, so there is no `unsafe` to annotate or Miri-check, and none may be added to appease the borrow checker. If a genuine need ever arises (FFI), the `unsafe-*` rules apply in full. |
+| `name-crate-no-rs` | The *repo* is `meshtastic-protocol-rs`; the crates are not (`meshtastic-proto`, `meshtastic-wire`, …). Keep new crate names un-suffixed. |
+
+Everything else — `proj-feature-additive`, `proj-msrv-declare`, the `lint-*`,
+`doc-*`, `test-*`, `name-*`, `type-*`, `pat-*`, `num-*` categories — applies as
+written.
+
+## Panics
+
+Tightens `err-no-unwrap-prod` / `err-expect-bugs-only`: on a microcontroller a
+panic is a device reset, so the bar is absolute rather than advisory.
+
 - **No `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, or
   `unreachable!` in library/production code paths.** They are permitted in
   tests, examples, and `build.rs`.
-  - The one exception: `.expect("message")` documenting an invariant the type
-    system genuinely cannot express. The message must state the invariant, not
-    describe the error (e.g. `.expect("header length validated above")`).
-- Return `Result<T, E>` for recoverable failures; reserve panics for
-  programmer bugs (broken invariants), never for bad input or I/O.
-- Document every `# Errors` and `# Panics` condition in the doc comment of any
-  public `fn` that can produce them.
+- The one exception: `.expect("message")` documenting an invariant the type
+  system genuinely cannot express. The message must state the invariant, not
+  describe the error (e.g. `.expect("header length validated above")`).
+- Reserve panics for programmer bugs (broken invariants), never for bad input
+  or I/O.
 
-## API design (public surface)
+## No-alloc API shape
 
-- **Accept borrowed; return without allocating by default.** Take `&str` /
-  `&[u8]` / `impl AsRef<_>` as parameters. Because the default build is
-  **no-alloc** (see *Project architecture*), the default output path serializes
-  into a **caller-provided `&mut [u8]`** (returning the written length) or into a
-  fixed-capacity `heapless::Vec` / `heapless::String`. Owned `String` / `Vec<u8>`
-  returns are permitted **only** on the `alloc`/`std` feature path, never in the
-  default API. Keep explicit lifetimes out of public signatures unless the API is
-  genuinely a borrow.
-- Accept the most general type that works: `impl IntoIterator`, `impl AsRef<str>`.
-  For byte/stream I/O use the `embedded-io` / `embedded-hal` traits (and their
-  `-async` variants), **not** `std::io::Read` / `std::io::Write`. The `std`
-  feature may add `std::io` adapters on top.
-- **Keep struct fields private** and expose behavior through methods. Use the
-  builder pattern for types with many optional fields; use *newtypes*
-  (`struct NodeId(u32)`) instead of raw primitives to make illegal states
-  unrepresentable.
-- Prefer expressive types over booleans and bare `Option`s in signatures —
-  a two-state enum documents intent better than a `bool` parameter.
-- Follow standard conversion naming: `as_*` (cheap borrow), `to_*` (expensive
-  clone), `into_*` (consuming). Implement `From`/`TryFrom` rather than custom
-  `from_*` constructors where a conversion is what's meant; `Into`/`TryInto`
-  come for free.
-- Name iterators and their methods conventionally: `iter`, `iter_mut`,
-  `into_iter`.
+Narrows the `api-*` and `own-slice-over-vec` rules for a no-alloc default:
 
-## Traits & derives
+- **Return without allocating.** The default output path serializes into a
+  **caller-provided `&mut [u8]`** (returning the written length) or into a
+  fixed-capacity `heapless::Vec` / `heapless::String`. Owned `String` /
+  `Vec<u8>` returns are permitted **only** on the `alloc`/`std` feature path,
+  never in the default API.
+- Byte/stream I/O uses the `embedded-io` / `embedded-hal` traits (and their
+  `-async` variants) in signatures.
+- Keep struct fields private and expose behavior through methods — the
+  micropb-generated types are the unavoidable exception (they emit public
+  fields).
 
-- **Eagerly derive** `Debug` on every public type, gated behind the std feature (its output must never be
-  empty). Also derive `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `PartialOrd`,
-  `Ord`, and `Default` wherever the semantics hold — downstream users expect them. Also derive defmt::Format gated
-  beind the defmt feature (eg: `#[cfg_attr(feature = "defmt", derive(defmt::Format))]`)
-- Implement `Display` for types that have a human-facing text form; do not
-  reuse `Debug` for that purpose.
-- Do not implement `Deref`/`DerefMut` except for genuine smart-pointer types.
-- Prefer implementing standard traits (`FromIterator`, `Extend`, `Default`)
-  over inventing bespoke equivalents.
+## Derives
 
-## Idiomatic constructs
+Extends `api-common-traits` with feature gating the skill doesn't cover:
 
-- **Iterators over index loops.** Use `for x in &collection` and
-  iterator-adapter chains (`map`/`filter`/`collect`/`fold`) instead of
-  C-style `for i in 0..len` indexing. Never write manual index arithmetic when
-  an iterator method exists.
-- Prefer `if let` / `let ... else` / `match` and combinators
-  (`map`, `and_then`, `unwrap_or_default`, `ok_or`, `?`) over nested
-  `if x.is_some() { x.unwrap() }` patterns.
-- Immutability by default: only add `mut` when a value is actually mutated.
-  Prefer shadowing over re-mutation where it clarifies intent.
-- Use slices (`&[T]`, `&str`) in interfaces rather than `&Vec<T>` / `&String`.
-- Let type inference work — don't annotate types that the compiler infers, but
-  do annotate public items and turbofish only where required for clarity.
+- Derive `Debug` on every public type, gated behind the `std` feature (its
+  output must never be empty). Don't unconditionally derive `Debug` to keep binary
+  size down on embedded targets.
+- Also derive `defmt::Format` behind the `defmt` feature:
+  `#[cfg_attr(feature = "defmt", derive(defmt::Format))]`.
+- Otherwise derive `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `PartialOrd`,
+  `Ord`, `Default` wherever the semantics hold.
 
 ## Prefer established crates over custom code
 
@@ -221,39 +222,9 @@ not to what generates it.
 Prefer the standard library (`core`/`alloc`) first, then a vetted crate, and
 only then a custom implementation — kept minimal, isolated, and well-tested.
 
-## Unsafe code
+## Protocol testing
 
-- The library should keep `#![deny(unsafe_code)]` at the crate root. Do not
-  introduce `unsafe` to work around the borrow checker.
-- If `unsafe` is genuinely required (FFI, verified performance-critical paths),
-  it must be justified: every `unsafe` block gets a `// SAFETY:` comment
-  proving the invariants hold, and every `unsafe fn` gets a `# Safety` doc
-  section stating the caller's obligations. Isolate it in the smallest possible
-  scope behind a safe abstraction.
-
-## Documentation
-
-- Every public item (`fn`, `struct`, `enum`, `trait`, module) gets a doc comment
-  (`///`) with a one-line summary sentence first.
-- Include a runnable `# Examples` block using `?` (not `.unwrap()`) for the
-  primary public entry points.
-- Keep the crate-level doc (`//!` in `lib.rs`) current with a short overview and
-  a usage example.
-
-## Testing
-
-- Unit tests live in `#[cfg(test)] mod tests` next to the code; integration
-  tests go in `tests/`.
-- Test behavior and edge cases (empty input, boundary lengths, malformed
-  protocol frames), not just the happy path. For a protocol library, favor
-  round-trip (encode → decode → assert-equal) tests.
-- `.unwrap()` / `.expect()` are fine inside tests.
-
-## Naming & style
-
-- Follow RFC 430 casing: `snake_case` items/modules, `CamelCase` types/traits,
-  `SCREAMING_SNAKE_CASE` consts/statics.
-- Let `rustfmt` own formatting; do not hand-format.
-- Keep word order and terminology consistent across the public API.
-
-[`thiserror`]: https://docs.rs/thiserror
+On top of the `test-*` rules: for a protocol library, favor **round-trip**
+(encode → decode → assert-equal) tests, and cover the protocol edge cases —
+empty input, malformed frames, truncated headers, and boundary lengths
+(exactly-full `heapless` capacity, the ≤256-byte LoRa frame).

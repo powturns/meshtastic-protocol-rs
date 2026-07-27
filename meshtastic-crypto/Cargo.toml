@@ -1,0 +1,47 @@
+[package]
+name = "meshtastic-crypto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Meshtastic packet cryptography"
+
+[dependencies]
+defmt = { version = "1", optional = true }
+zeroize = { version = "1", default-features = false }
+
+# Optional ExtraNonce::random(&mut impl RngCore) helper.
+rand_core = { version = "0.9", optional = true, default-features = false }
+
+# --- software backend
+aes = { version = "0.9", optional = true, default-features = false }
+ctr = { version = "0.10", optional = true, default-features = false }
+sha2 = { version = "0.11", optional = true, default-features = false }
+aead = { version = "0.6", optional = true, default-features = false }
+ccm = { version = "=0.6.0-rc.3", optional = true, default-features = false }
+
+x25519-dalek = { version = "3", optional = true, default-features = false, features = [
+    "static_secrets",
+    "zeroize",
+] }
+
+[dev-dependencies]
+hex-literal = "1"
+# Self dev-dependency: enables the features the integration tests need for the dev
+# graph only, so a bare `cargo test` exercises them. Does not affect the shipping
+# build (dev-dependencies are never linked into a downstream binary).
+meshtastic-crypto = { path = ".", features = ["software", "debug", "rng"] }
+
+[features]
+default = []
+# Software PKC primitives (X25519 + SHA-256).
+pkc = ["dep:x25519-dalek", "dep:sha2"]
+# Full software backend for both the channel and direct paths.
+software = ["pkc", "dep:aes", "dep:ctr", "dep:ccm", "dep:aead"]
+# Derive `Debug` on public types (secrets stay redacted) and implement
+# `core::error::Error`, which requires `Debug`. Purely additive: adds derives, not
+# dependencies, and never changes protocol semantics. Off by default to keep the
+# firmware build small.
+debug = []
+std = ["debug"]
+defmt = ["dep:defmt"]
+rng = ["dep:rand_core"]
