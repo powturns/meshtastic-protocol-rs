@@ -11,6 +11,13 @@
 --
 -- Sans-io: the packet id, hop limit and (for a DM) the 4-byte extra-nonce are
 -- inputs supplied by the caller, not values this spec reads from a clock or RNG.
+--
+-- Transmission is a *request*, not an act. The flow ends by emitting a TransmitFrame
+-- action carrying a relative backoff, and the transport reports back via
+-- TransmitCompleted. Meshtastic mandates a randomised contention-window delay before
+-- every transmission, including locally originated ones — `tx_after` is a field of
+-- MeshPacket — so a core that claimed to have transmitted would be teaching its
+-- caller to misbehave on a shared channel.
 
 use "./domain.allium" as mesh
 
@@ -52,15 +59,24 @@ entity OutboundMessage {
     -- for channel messages.
     extra_nonce: Integer?
 
-    status: queued | encrypted | transmitted | rejected
+    status: queued | encrypted | scheduled | transmitted | rejected
 
     -- Why the message was rejected. Present only in the rejected state.
     rejection: SendRejection when status = rejected
 
+    -- How long the transport must wait before putting this frame on air, in
+    -- milliseconds *from the moment the action is emitted*. Set when the frame is
+    -- scheduled. See the SendBackoffIsRelative guarantee for why this is a duration
+    -- and not a deadline.
+    not_before_ms: Integer when status = scheduled | transmitted
+
     transitions status {
         queued -> encrypted
         queued -> rejected
-        encrypted -> transmitted
+        -- Emitting the transmit action, not the transmission itself.
+        encrypted -> scheduled
+        -- The transport reports the frame actually went out.
+        scheduled -> transmitted
         terminal: transmitted, rejected
     }
 
@@ -173,11 +189,50 @@ rule EncryptOrRejectMessage {
         -- caller could retry.
 }
 
--- Emit the on-air frame once a message is encrypted: the 16-byte header followed
--- immediately by the ciphertext, no length prefix.
-rule TransmitMessage {
+-- Schedule the on-air frame once a message is encrypted. Emits an *action* — a
+-- request for the transport to transmit the 16-byte header followed immediately by
+-- the ciphertext, no length prefix, no earlier than `not_before_ms` from now.
+--
+-- This is deliberately not a terminal "and then it was sent". Meshtastic requires a
+-- randomised pre-transmit backoff even for locally originated packets, and the
+-- protocol models it: `tx_after` is a field of MeshPacket (mesh.proto). A core that
+-- reported "transmitted" here would teach the transport to send immediately, which
+-- produces a node that talks over its neighbours — an interop defect no round-trip
+-- test can catch, because the bytes are all correct.
+--
+-- The backoff duration is a protocol concern, not a device one: it derives from the
+-- channel-utilisation-scaled contention window and the modem's slot time. It is
+-- supplied to this flow rather than invented here (sans-io: no clock, no RNG), and
+-- the layer that computes it is a separate concern from this one.
+rule ScheduleTransmit {
     when: message: OutboundMessage.status becomes encrypted
     requires: message.status = encrypted
+    ensures:
+        message.status = scheduled
+        message.not_before_ms = backoff_ms(message)
+        TransmitFrame(
+            packet_id: message.packet.packet_id,
+            to: message.packet.to,
+            channel_hash: message.packet.channel_hash,
+            scheme: message.scheme,
+            not_before_ms: message.not_before_ms
+        )
+    @guidance
+        -- next_hop is 0 for this leaf node. `backoff_ms` names the injected
+        -- contention-window delay; a value of 0 means "no constraint beyond
+        -- listen-before-talk", not "bypass the transport's CAD check".
+}
+
+-- The transport reports that a scheduled frame actually went on air. This closes
+-- the loop the device layer really has: the core requested a transmission and now
+-- learns it completed, exactly mirroring how RadioFrameReceived feeds the receive
+-- flow. Without this input the core could never distinguish "handed to the radio"
+-- from "on air", which is the distinction an ack timeout depends on.
+rule ConfirmTransmit {
+    when: TransmitCompleted(packet_id)
+    let message = OutboundMessages where packet.packet_id = packet_id
+    requires: message != null
+    requires: message.status = scheduled
     ensures:
         message.status = transmitted
         FrameTransmitted(
@@ -186,8 +241,6 @@ rule TransmitMessage {
             channel_hash: message.packet.channel_hash,
             scheme: message.scheme
         )
-    @guidance
-        -- next_hop and relay_node in the emitted header are 0 for this leaf node.
 }
 
 ------------------------------------------------------------
@@ -199,7 +252,7 @@ rule TransmitMessage {
 -- bytes of overhead.
 invariant FrameNeverExceedsLoRaMaximum {
     for m in OutboundMessages:
-        m.status in {encrypted, transmitted} implies
+        m.status in {encrypted, scheduled, transmitted} implies
             (m.scheme = pkc
                 implies mesh/config.header_size_bytes
                     + m.plaintext_length
@@ -225,6 +278,14 @@ invariant PkcMessagesCarryExtraNonce {
         m.scheme = pkc implies m.extra_nonce != null
 }
 
+-- Nothing goes on air without having been scheduled first. A frame can only reach
+-- `transmitted` through `scheduled`, so the transport always had a backoff to
+-- honour; there is no path that hands bytes to the radio unconditionally.
+invariant TransmittedFramesWereScheduled {
+    for m in OutboundMessages:
+        m.status = transmitted implies m.not_before_ms != null
+}
+
 -- The packet's source address is always this node's own address.
 invariant OutboundFromIsSender {
     for m in OutboundMessages:
@@ -237,6 +298,13 @@ invariant OutboundFromIsSender {
 
 -- The application (firmware code above this library) that asks the node to send.
 actor Application {
+    identified_by: mesh/LocalNode where address.node_num > 0
+}
+
+-- The radio / transport layer below this library. It receives transmit actions,
+-- honours the backoff and listen-before-talk, and reports completion. The same
+-- actor delivers inbound frames in receive.allium.
+actor RadioTransport {
     identified_by: mesh/LocalNode where address.node_num > 0
 }
 
@@ -274,4 +342,46 @@ surface MessageSending {
         -- must populate mesh/LocalNode.peer_keys for any peer it wants to DM, and
         -- owns the question of whether a given key genuinely belongs to that node —
         -- a question the mesh itself does not answer (see domain.allium PeerKey).
+}
+
+-- The transport-facing send boundary. This core does not transmit; it emits
+-- TransmitFrame actions and is told when one completed.
+surface FrameTransmission {
+    facing radio: RadioTransport
+
+    emits:
+        TransmitFrame(packet_id, to, channel_hash, scheme, not_before_ms)
+
+    provides:
+        TransmitCompleted(radio, packet_id)
+
+    @guarantee SendBackoffIsRelative
+        -- `not_before_ms` is a delay measured from when the action is emitted, not
+        -- an absolute deadline. Two reasons. First, it needs no shared epoch: the
+        -- transport maps it straight onto its own timer, so embassy, RTIC and a
+        -- blocking delay all consume it identically. Second, a bare 32-bit
+        -- millisecond *instant* wraps every 49.7 days, and naive `now >= deadline`
+        -- comparisons across that wrap are exactly the class of bug a
+        -- continuously-running node hits in the field. A duration has no epoch to
+        -- wrap.
+
+    @guarantee CoreNeverTransmits
+        -- Reaching `scheduled` is a request, not a transmission. The core owns no
+        -- radio and no timer; only TransmitCompleted moves a message to
+        -- `transmitted`. A message stuck in `scheduled` means the transport never
+        -- reported back, which is observable rather than silent.
+
+    @guidance
+        -- The transport still owns listen-before-talk. `not_before_ms` is a floor,
+        -- not a licence to transmit at that instant: the transport must also find
+        -- the channel clear (CAD) and, if it is busy, re-request a delay rather than
+        -- transmitting anyway. Meshtastic's contention window is what keeps a dense
+        -- mesh usable, and a node that ignores it degrades the channel for everyone
+        -- in range, not just itself.
+
+    @guidance
+        -- Wall-clock time is a separate concern from this delay and must not be
+        -- conflated with it. Scheduling here is monotonic and relative; the protobuf
+        -- `rx_time` field is epoch seconds. One "now" cannot serve both, so the
+        -- receive flow carries its own timestamp (see receive.allium).
 }

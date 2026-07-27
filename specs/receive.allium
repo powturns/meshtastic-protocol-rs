@@ -68,6 +68,20 @@ entity InboundFrame {
     header: mesh/FrameHeader
     ciphertext_length: Integer
 
+    -- Radio-layer reception metadata, captured at the boundary because it is not
+    -- recoverable afterwards. A leaf node does not act on any of it, but all three
+    -- are MeshPacket fields (rx_snr, rx_rssi, rx_time) that a phone-API bridge or a
+    -- future router needs, and rx_snr specifically feeds the contention-window
+    -- calculation for a rebroadcast. Widening this boundary later would be a
+    -- breaking change to every caller; carrying it now costs one struct.
+    rx_snr: Integer
+    rx_rssi: Integer
+    -- Wall-clock arrival time, epoch seconds — a *different* clock from the
+    -- monotonic, relative delays used for send scheduling. Deliberately a separate
+    -- concept: one "now" cannot serve both. Absent when the transport has no
+    -- real-time clock, which is common on a bare MCU.
+    rx_time: Integer?
+
     -- Selected once the frame is classified.
     scheme: mesh/EncryptionScheme when status = decrypted | delivered
     -- The channel whose hash matched (absent for a PKC direct message).
@@ -103,12 +117,15 @@ entity InboundFrame {
 -- classification. next_hop and relay_node in the header are ignored by this leaf
 -- node.
 rule ReceiveFrame {
-    when: RadioFrameReceived(header, ciphertext_length)
+    when: RadioFrameReceived(header, ciphertext_length, rx_snr, rx_rssi, rx_time)
     ensures:
         InboundFrame.created(
             receiver: local,
             header: header,
             ciphertext_length: ciphertext_length,
+            rx_snr: rx_snr,
+            rx_rssi: rx_rssi,
+            rx_time: rx_time,
             status: received
         )
 }
@@ -258,7 +275,7 @@ surface FrameReception {
     facing radio: RadioTransport
 
     provides:
-        RadioFrameReceived(radio, header, ciphertext_length)
+        RadioFrameReceived(radio, header, ciphertext_length, rx_snr, rx_rssi, rx_time)
 
     @guarantee UndecryptableFramesNotDelivered
         -- Frames not addressed to this node / one of its channels, or which
@@ -271,6 +288,17 @@ surface FrameReception {
         -- responsibility and are intentionally out of scope for this core: the
         -- transport decides when to listen and pushes each captured frame in via
         -- RadioFrameReceived.
+
+    @guidance
+        -- rx_snr and rx_rssi come straight from the radio's packet status and are
+        -- recorded even though a leaf node ignores them: they are MeshPacket fields,
+        -- and rx_snr is the input to the contention-window weighting used when a
+        -- packet is rebroadcast. They cannot be recovered after the boundary, so
+        -- capturing them here avoids a breaking signature change later.
+        --
+        -- rx_time is optional wall-clock epoch seconds, and is a different clock
+        -- from the monotonic relative delays in send.allium. A bare MCU with no RTC
+        -- supplies null rather than a fabricated value.
 }
 
 -- The application-facing view of a decrypted, delivered message.
