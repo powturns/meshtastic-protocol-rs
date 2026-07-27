@@ -92,8 +92,16 @@ Consequences for this crate:
   invariant that proves every mapping still matches a real field — keep it at
   zero when the protos update. Only fields upstream left dynamic fall back to the
   conservative default in `build.rs`.
-- Codegen runs via `micropb-gen` in `build.rs` and **requires `protoc`** at build
-  time (document this in the crate README / CI).
+- Codegen runs via `micropb-gen` in `build.rs` and needs **no `protoc`** — and
+  must stay that way. `protox` (already required to resolve nanopb's name-only
+  wildcards) parses the `.proto` set in pure Rust, and the resulting
+  `FileDescriptorSet` is re-encoded with `prost` and handed to
+  `micropb-gen::Generator::compile_fdset_file`. Do not reintroduce
+  `compile_protos`, which shells out to `protoc`. Note that `protox` returns every
+  transitive import while `protoc -o` does not, so the descriptor set is filtered
+  back to just the listed protos before codegen — without that, micropb generates
+  types for `descriptor.proto` itself, which cannot compile (`DescriptorProto` is
+  recursive and `heapless::Vec` cannot box it).
 - The proto set uses `oneof` heavily and **no `map` fields** — no map-container
   configuration is needed.
 - micropb makes no panic-free guarantee, so the *Panics* rules below apply with

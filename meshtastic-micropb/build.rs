@@ -7,7 +7,10 @@
 //! script parses them and translates each entry into a `micropb-gen` field
 //! configuration. See [`options`] for the mapping rules.
 //!
-//! Requires `protoc` on the build host.
+//! **No `protoc` is required.** The `.proto` set is parsed by [`protox`], a
+//! pure-Rust protobuf compiler, and the resulting descriptor set is handed to
+//! `micropb-gen` directly. `options` needs that same descriptor set to resolve
+//! nanopb's name-only wildcards, so this also parses the proto set exactly once.
 
 use micropb_gen::{Config, Generator};
 
@@ -17,7 +20,8 @@ mod options;
 const PACKAGE: &str = "meshtastic";
 /// Directory holding the `.proto` and `.options` files.
 const PROTO_DIR: &str = "src/protobufs/meshtastic";
-/// protoc/protox include root — `import "meshtastic/…"` resolves against this.
+/// Include root — `import "meshtastic/…"` and `import "nanopb.proto"` resolve
+/// against this.
 const INCLUDE: &str = "src/protobufs";
 
 /// Upstream Meshtastic proto files (all `package meshtastic;`, proto3).
@@ -66,13 +70,19 @@ fn main() {
     generator.configure(".", Config::new().max_len(8).max_bytes(64));
 
     // Authoritative per-field capacities parsed from the nanopb `.options` files.
-    options::apply(&mut generator, PACKAGE, PROTO_DIR, INCLUDE, PROTOS);
-
-    // `import "nanopb.proto"` must resolve; the whole tree lives under protobufs/.
-    generator.add_protoc_arg(format!("-I{INCLUDE}"));
+    // Hands back the descriptor set it resolved those against, so codegen reuses
+    // the same parse instead of compiling the proto set again.
+    let fdset = options::apply(&mut generator, PACKAGE, PROTO_DIR, INCLUDE, PROTOS);
 
     let out = std::env::var("OUT_DIR").expect("OUT_DIR set by cargo");
+
+    // micropb-gen consumes a *serialized* descriptor set, so round-trip the
+    // in-memory one through OUT_DIR rather than shelling out to protoc.
+    let fdset_path = format!("{out}/meshtastic.fdset");
+    std::fs::write(&fdset_path, prost::Message::encode_to_vec(&fdset))
+        .expect("write descriptor set to OUT_DIR");
+
     generator
-        .compile_protos(PROTOS, format!("{out}/meshtastic.rs"))
-        .expect("micropb-gen: protobuf compilation failed");
+        .compile_fdset_file(&fdset_path, format!("{out}/meshtastic.rs"))
+        .expect("micropb-gen: codegen from descriptor set failed");
 }

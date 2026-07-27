@@ -28,14 +28,14 @@
 //! than ad-hoc text scanning. The nanopb `.options` files use a bespoke text
 //! format with no standard parser, so those are still read directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use micropb_gen::config::IntSize;
 use micropb_gen::{Config, Generator};
-use prost_types::DescriptorProto;
 use prost_types::field_descriptor_proto::{Label, Type};
+use prost_types::{DescriptorProto, FileDescriptorSet};
 
 /// The capacity-relevant nanopb options for a single field pattern.
 #[derive(Default, Clone, Copy)]
@@ -81,17 +81,22 @@ struct Target {
 }
 
 /// Parse every `.options` file under `options_dir` and apply the resulting field
-/// configuration to `generator`. `include` is the protoc include root and
-/// `protos` the proto files to compile (both used to derive the field set).
+/// configuration to `generator`. `include` is the include root and `protos` the
+/// proto files to compile (both used to derive the field set).
+///
+/// Returns the [`FileDescriptorSet`] the field set was derived from, so the
+/// caller can feed the *same* parse to codegen rather than compiling the proto
+/// set a second time.
 pub fn apply(
     generator: &mut Generator,
     package: &str,
     options_dir: &str,
     include: &str,
     protos: &[&str],
-) {
+) -> FileDescriptorSet {
     let opts = parse_options(Path::new(options_dir));
-    let fields = scan_fields(include, protos, package);
+    let fds = compile_fdset(include, protos);
+    let fields = flatten_fields(&fds, package);
 
     for (pattern, set) in &opts {
         if set.is_empty() {
@@ -101,6 +106,8 @@ pub fn apply(
             apply_one(generator, &target, set);
         }
     }
+
+    fds
 }
 
 /// Read and merge all `.options` files, keyed by nanopb field pattern.
@@ -149,12 +156,22 @@ fn parse_options(dir: &Path) -> BTreeMap<String, OptSet> {
     map
 }
 
-/// Compile the proto set with `protox` and flatten it into a field list.
+/// Compile the proto set with `protox`, a pure-Rust protobuf compiler.
 ///
-/// Only messages in `package` are kept (imported files such as the well-known
-/// types and `nanopb.proto` are ignored). Map-entry synthetic messages are
-/// skipped. Nested messages contribute their names to `msg_path`.
-fn scan_fields(include: &str, protos: &[&str], package: &str) -> Vec<FieldInfo> {
+/// This is the only parse of the `.proto` set: the resulting descriptor set both
+/// drives the wildcard resolution below and is handed to `micropb-gen` for
+/// codegen, so `protoc` is never invoked. `protox::compile` records source info,
+/// which is what preserves proto comments as Rust doc comments.
+///
+/// The returned set contains **only** the requested files. `protox` also returns
+/// every transitive import (`nanopb.proto` and, through it,
+/// `google/protobuf/descriptor.proto`), whereas `protoc -o` omits imports unless
+/// `--include_imports` is passed. Handing those extras to micropb-gen would
+/// generate types for the descriptor schema itself — which fails to compile,
+/// since `DescriptorProto` is recursive and a `heapless::Vec` cannot box it. The
+/// imports are only needed to *resolve* nanopb's field options, never to emit
+/// code, so they are dropped once parsing is done.
+fn compile_fdset(include: &str, protos: &[&str]) -> FileDescriptorSet {
     // protox resolves file names against the include root, so pass names relative
     // to it — matching how they appear in `import` statements.
     let prefix = format!("{include}/");
@@ -163,8 +180,25 @@ fn scan_fields(include: &str, protos: &[&str], package: &str) -> Vec<FieldInfo> 
         .map(|p| p.strip_prefix(&prefix).unwrap_or(p))
         .collect();
 
-    let fds = protox::compile(rel, [include]).expect("protox: failed to parse .proto set");
+    let mut fds = protox::compile(&rel, [include]).expect("protox: failed to parse .proto set");
 
+    let requested: BTreeSet<&str> = rel.iter().copied().collect();
+    fds.file.retain(|f| requested.contains(f.name()));
+    assert_eq!(
+        fds.file.len(),
+        requested.len(),
+        "descriptor set should hold exactly the requested protos"
+    );
+
+    fds
+}
+
+/// Flatten a descriptor set into a field list.
+///
+/// Only messages in `package` are kept (imported files such as the well-known
+/// types and `nanopb.proto` are ignored). Map-entry synthetic messages are
+/// skipped. Nested messages contribute their names to `msg_path`.
+fn flatten_fields(fds: &FileDescriptorSet, package: &str) -> Vec<FieldInfo> {
     let mut out = Vec::new();
     for file in &fds.file {
         if file.package() != package {

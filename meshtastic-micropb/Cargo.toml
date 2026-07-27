@@ -17,6 +17,9 @@ heapless = "0.9"
 
 [build-dependencies]
 micropb-gen = "0.6.0"
+# `protox` parses the .proto set in pure Rust (no `protoc` on the build host);
+# `prost` re-encodes the resulting descriptor set so micropb-gen can consume it.
+prost = "0.14.4"
 prost-types = "0.14.4"
 protox = "0.9.1"
 
