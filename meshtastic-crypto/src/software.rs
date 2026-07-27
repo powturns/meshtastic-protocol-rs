@@ -145,3 +145,51 @@ impl Sha256Backend for SoftwareCrypto {
         Ok(Sha256::digest(input).into())
     }
 }
+
+// --- Unified PKC seam ----------------------------------------------------------
+
+/// `SoftwareCrypto` implements [`PkcCrypto`] directly, so the all-software case
+/// needs no [`ComposedPkc`](crate::ComposedPkc) adapter.
+///
+/// The single `Error` is [`PayloadTooLong`], not `Infallible`: three of the four
+/// operations genuinely cannot fail, but `ccm_encrypt` can report an over-long
+/// payload (unreachable within a 255-byte LoRa frame, yet real, and reporting it
+/// beats emitting an all-zero tag). The three infallible arms are collapsed with
+/// `match e {}` — `Infallible` has no variants, so that match is exhaustive and
+/// introduces no panicking path.
+#[cfg(feature = "software")]
+impl crate::pkc::PkcCrypto for SoftwareCrypto {
+    type Error = PayloadTooLong;
+
+    fn ccm_encrypt(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 13],
+        buf: &mut [u8],
+        tag: &mut [u8; 8],
+    ) -> Result<(), Self::Error> {
+        AeadBackend::ccm_encrypt(self, key, nonce, buf, tag)
+    }
+
+    fn ccm_decrypt(
+        &self,
+        key: &[u8; 32],
+        nonce: &[u8; 13],
+        buf: &mut [u8],
+        tag: &[u8; 8],
+    ) -> Result<(), AeadError<Self::Error>> {
+        AeadBackend::ccm_decrypt(self, key, nonce, buf, tag)
+    }
+
+    fn diffie_hellman(
+        &self,
+        our_private: &PrivateKey,
+        their_public: &PublicKey,
+    ) -> Result<[u8; 32], Self::Error> {
+        KeyAgreement::diffie_hellman(self, our_private, their_public).map_err(|e| match e {})
+    }
+
+    fn sha256(&self, input: &[u8]) -> Result<[u8; 32], Self::Error> {
+        Sha256Backend::sha256(self, input).map_err(|e| match e {})
+    }
+}

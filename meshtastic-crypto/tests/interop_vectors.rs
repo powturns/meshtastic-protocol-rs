@@ -119,7 +119,7 @@ fn frozen_pkc_vector_is_stable() {
             &PublicKey::from(BOB_PUB),
             PACKET_ID,
             SENDER,
-            ExtraNonce(0x1122_3344),
+            ExtraNonce::from_csprng_u32(0x1122_3344),
             &mut buf,
             PLAINTEXT.len(),
         )

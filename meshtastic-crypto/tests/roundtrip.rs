@@ -75,7 +75,7 @@ fn pkc_cross_node_roundtrip() {
             &PublicKey::from(BOB_PUB),
             pid,
             sender,
-            ExtraNonce(0xDEAD_BEEF),
+            ExtraNonce::from_csprng_u32(0xDEAD_BEEF),
             &mut buf,
             msg.len(),
         )
@@ -111,7 +111,7 @@ fn pkc_tampered_tag_fails_auth() {
             &PublicKey::from(BOB_PUB),
             pid,
             sender,
-            ExtraNonce(1),
+            ExtraNonce::from_csprng_u32(1),
             &mut buf,
             msg.len(),
         )
@@ -137,7 +137,7 @@ fn pkc_low_order_public_key_rejected() {
         &PublicKey::from([0u8; 32]), // low-order point → all-zero shared secret
         PacketId(1),
         NodeNum(1),
-        ExtraNonce(1),
+        ExtraNonce::from_csprng_u32(1),
         &mut buf,
         4,
     );
@@ -154,7 +154,7 @@ fn pkc_buffer_too_small_rejected_before_mutation() {
         &PublicKey::from(BOB_PUB),
         PacketId(1),
         NodeNum(1),
-        ExtraNonce(1),
+        ExtraNonce::from_csprng_u32(1),
         &mut buf,
         4,
     );
@@ -206,7 +206,7 @@ fn pkc_roundtrip_at_max_frame_plaintext() {
             &PublicKey::from(BOB_PUB),
             PacketId(1),
             NodeNum(1),
-            ExtraNonce(0xABCD_1234),
+            ExtraNonce::from_csprng_u32(0xABCD_1234),
             &mut buf,
             plain.len(),
         )
@@ -239,7 +239,7 @@ fn pkc_empty_plaintext_roundtrips_to_bare_overhead() {
             &PublicKey::from(BOB_PUB),
             PacketId(1),
             NodeNum(1),
-            ExtraNonce(9),
+            ExtraNonce::from_csprng_u32(9),
             &mut buf,
             0,
         )
@@ -270,7 +270,7 @@ fn pkc_absurd_plaintext_len_errors_rather_than_overflowing() {
         &PublicKey::from(BOB_PUB),
         PacketId(1),
         NodeNum(1),
-        ExtraNonce(1),
+        ExtraNonce::from_csprng_u32(1),
         &mut buf,
         usize::MAX - 4,
     );
@@ -336,7 +336,7 @@ fn pkc_wrong_sender_in_nonce_fails_auth() {
             &PublicKey::from(BOB_PUB),
             PacketId(1),
             NodeNum(1),
-            ExtraNonce(1),
+            ExtraNonce::from_csprng_u32(1),
             &mut buf,
             msg.len(),
         )
@@ -365,7 +365,7 @@ fn pkc_auth_failure_zeroes_the_buffer() {
             &PublicKey::from(BOB_PUB),
             PacketId(1),
             NodeNum(1),
-            ExtraNonce(1),
+            ExtraNonce::from_csprng_u32(1),
             &mut buf,
             msg.len(),
         )

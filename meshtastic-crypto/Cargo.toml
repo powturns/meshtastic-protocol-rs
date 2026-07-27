@@ -9,8 +9,13 @@ description = "Meshtastic packet cryptography"
 defmt = { version = "1", optional = true }
 zeroize = { version = "1", default-features = false }
 
-# Optional ExtraNonce::random(&mut impl RngCore) helper.
-rand_core = { version = "0.9", optional = true, default-features = false }
+# Optional ExtraNonce::random(&mut impl CryptoRng) helper.
+#
+# Pinned to the SAME major as x25519-dalek's rand_core, deliberately: this version
+# appears in a public signature, so if it diverged from dalek's, a caller could not
+# pass one RNG to both. Re-exported as `meshtastic_crypto::rand_core` so layers
+# above cannot pick a different one by accident.
+rand_core = { version = "0.10", optional = true, default-features = false }
 
 # --- software backend
 aes = { version = "0.9", optional = true, default-features = false }

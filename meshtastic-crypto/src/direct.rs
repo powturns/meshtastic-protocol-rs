@@ -1,6 +1,7 @@
 //! Direct-message (PKC) cipher: X25519 ECDH → SHA-256 → AES-256-CCM.
 //!
-//! Composes three per-operation backends. The derived key and shared secret are
+//! Generic over a single [`PkcCrypto`] backend, so this type and every layer above
+//! it name one type parameter and one error. The derived key and shared secret are
 //! held in [`zeroize::Zeroizing`] so they are wiped on drop.
 
 use zeroize::Zeroizing;
@@ -9,15 +10,19 @@ use crate::PKC_OVERHEAD;
 use crate::error::{AeadError, DirectError};
 use crate::keys::{ExtraNonce, NodeNum, PacketId, PrivateKey, PublicKey};
 use crate::nonce::pkc_nonce;
-use crate::traits::{AeadBackend, KeyAgreement, Sha256Backend};
+use crate::pkc::PkcCrypto;
 
-/// Result of a direct-message operation, parameterised by the three backend
-/// error types. A bound-free alias (keeps the public signatures readable and
-/// avoids `type_alias_bounds`).
-pub type DirectResult<T, Ae, Ke, He> = Result<T, DirectError<Ae, Ke, He>>;
+/// Result of a direct-message operation, over the backend's single error type.
+/// A bound-free alias (keeps the public signatures readable and avoids
+/// `type_alias_bounds`).
+pub type DirectResult<T, E> = Result<T, DirectError<E>>;
 
-/// PKC direct-message cipher, generic over the AEAD, key-agreement, and hash
-/// backends so each can be hardware-accelerated independently.
+/// PKC direct-message cipher over a single [`PkcCrypto`] backend.
+///
+/// One type parameter and one error type, so the layers above do not accumulate
+/// them. Per-operation hardware acceleration is still available — build the
+/// backend from three independent implementations with
+/// [`ComposedPkc`](crate::ComposedPkc).
 ///
 /// # Examples
 /// ```
@@ -56,7 +61,7 @@ pub type DirectResult<T, Ae, Ke, He> = Result<T, DirectError<Ae, Ke, He>>;
 /// let msg = b"secret";
 /// let mut buf = [0u8; 32];
 /// buf[..msg.len()].copy_from_slice(msg);
-/// let n = cipher.encrypt(&alice_priv, &bob_pub, id, sender, ExtraNonce(7), &mut buf, msg.len())?;
+/// let n = cipher.encrypt(&alice_priv, &bob_pub, id, sender, ExtraNonce::from_csprng_u32(7), &mut buf, msg.len())?;
 /// assert_eq!(n, msg.len() + 12);
 ///
 /// // Bob recovers it with his private key and Alice's public key.
@@ -65,20 +70,17 @@ pub type DirectResult<T, Ae, Ke, He> = Result<T, DirectError<Ae, Ke, He>>;
 /// # }
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-pub struct DirectCipher<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> {
-    aead: A,
-    key_agreement: K,
-    hash: H,
+pub struct DirectCipher<C: PkcCrypto> {
+    crypto: C,
 }
 
-impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
-    /// Composes a direct-message cipher from its three backends.
-    pub const fn new(aead: A, key_agreement: K, hash: H) -> Self {
-        Self {
-            aead,
-            key_agreement,
-            hash,
-        }
+impl<C: PkcCrypto> DirectCipher<C> {
+    /// Wraps a PKC backend.
+    ///
+    /// To mix hardware and software per operation, build the backend with
+    /// [`ComposedPkc`](crate::ComposedPkc) first.
+    pub const fn new(crypto: C) -> Self {
+        Self { crypto }
     }
 
     /// Encrypts a direct message in place.
@@ -98,8 +100,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
     /// - [`DirectError::BufferTooSmall`] if `buf` cannot hold the 12-byte overhead
     ///   (checked before any mutation);
     /// - [`DirectError::WeakPublicKey`] if the peer key is low-order;
-    /// - [`DirectError::KeyAgreement`] / [`DirectError::Hash`] / [`DirectError::Aead`]
-    ///   on a backend fault.
+    /// - [`DirectError::Backend`] on a backend fault.
     // Each parameter is a distinct, security-relevant input to the operation;
     // bundling them into a struct would obscure the contract rather than clarify it.
     #[allow(clippy::too_many_arguments)]
@@ -112,7 +113,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
         extra_nonce: ExtraNonce,
         buf: &mut [u8],
         plaintext_len: usize,
-    ) -> DirectResult<usize, A::Error, K::Error, H::Error> {
+    ) -> DirectResult<usize, C::Error> {
         // `checked_add`: an absurd `plaintext_len` must not wrap past the bounds
         // check and then panic on the slice index below.
         let needed =
@@ -130,15 +131,15 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
         }
 
         let key = self.derive_key(our_private, their_public)?;
-        let nonce = pkc_nonce(packet_id.0, sender.0, extra_nonce.0);
+        let nonce = pkc_nonce(packet_id.0, sender.0, extra_nonce.get());
 
         let mut tag = [0u8; 8];
-        self.aead
+        self.crypto
             .ccm_encrypt(&key, &nonce, &mut buf[..plaintext_len], &mut tag)
-            .map_err(DirectError::Aead)?;
+            .map_err(DirectError::Backend)?;
 
         buf[plaintext_len..plaintext_len + 8].copy_from_slice(&tag);
-        buf[plaintext_len + 8..needed].copy_from_slice(&extra_nonce.0.to_le_bytes());
+        buf[plaintext_len + 8..needed].copy_from_slice(&extra_nonce.get().to_le_bytes());
         Ok(needed)
     }
 
@@ -155,8 +156,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
     /// - [`DirectError::WeakPublicKey`] on a low-order peer key;
     /// - [`DirectError::AuthFailed`] if the tag does not verify — the buffer is
     ///   zeroed and its contents MUST NOT be used;
-    /// - [`DirectError::KeyAgreement`] / [`DirectError::Hash`] / [`DirectError::Aead`]
-    ///   on a backend fault.
+    /// - [`DirectError::Backend`] on a backend fault.
     pub fn decrypt(
         &self,
         our_private: &PrivateKey,
@@ -165,7 +165,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
         sender: NodeNum,
         buf: &mut [u8],
         ciphertext_len: usize,
-    ) -> DirectResult<usize, A::Error, K::Error, H::Error> {
+    ) -> DirectResult<usize, C::Error> {
         if ciphertext_len < PKC_OVERHEAD {
             return Err(DirectError::CiphertextTooShort);
         }
@@ -188,7 +188,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
         let nonce = pkc_nonce(packet_id.0, sender.0, extra_nonce);
 
         match self
-            .aead
+            .crypto
             .ccm_decrypt(&key, &nonce, &mut buf[..body_len], &tag)
         {
             Ok(()) => Ok(body_len),
@@ -197,7 +197,7 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
                 buf[..body_len].fill(0);
                 Err(match e {
                     AeadError::AuthFailed => DirectError::AuthFailed,
-                    AeadError::Backend(e) => DirectError::Aead(e),
+                    AeadError::Backend(e) => DirectError::Backend(e),
                 })
             }
         }
@@ -209,19 +209,19 @@ impl<A: AeadBackend, K: KeyAgreement, H: Sha256Backend> DirectCipher<A, K, H> {
         &self,
         our_private: &PrivateKey,
         their_public: &PublicKey,
-    ) -> DirectResult<Zeroizing<[u8; 32]>, A::Error, K::Error, H::Error> {
+    ) -> DirectResult<Zeroizing<[u8; 32]>, C::Error> {
         let shared = Zeroizing::new(
-            self.key_agreement
+            self.crypto
                 .diffie_hellman(our_private, their_public)
-                .map_err(DirectError::KeyAgreement)?,
+                .map_err(DirectError::Backend)?,
         );
         if is_all_zero(&shared) {
             return Err(DirectError::WeakPublicKey);
         }
         let key = self
-            .hash
+            .crypto
             .sha256(shared.as_slice())
-            .map_err(DirectError::Hash)?;
+            .map_err(DirectError::Backend)?;
         Ok(Zeroizing::new(key))
     }
 }
@@ -231,10 +231,12 @@ fn is_all_zero(bytes: &[u8; 32]) -> bool {
     bytes.iter().fold(0u8, |acc, &b| acc | b) == 0
 }
 
-/// A [`DirectCipher`] whose three backends are all [`crate::SoftwareCrypto`].
+/// A [`DirectCipher`] backed by [`crate::SoftwareCrypto`].
+///
+/// `SoftwareCrypto` implements [`PkcCrypto`] directly, so no
+/// [`ComposedPkc`](crate::ComposedPkc) adapter is needed for the all-software case.
 #[cfg(feature = "software")]
-pub type SoftwareDirectCipher =
-    DirectCipher<crate::SoftwareCrypto, crate::SoftwareCrypto, crate::SoftwareCrypto>;
+pub type SoftwareDirectCipher = DirectCipher<crate::SoftwareCrypto>;
 
 #[cfg(feature = "software")]
 impl SoftwareDirectCipher {
@@ -242,10 +244,6 @@ impl SoftwareDirectCipher {
     /// (RustCrypto X25519 + SHA-256 + AES-256-CCM).
     #[must_use]
     pub const fn software() -> Self {
-        Self::new(
-            crate::SoftwareCrypto::new(),
-            crate::SoftwareCrypto::new(),
-            crate::SoftwareCrypto::new(),
-        )
+        Self::new(crate::SoftwareCrypto::new())
     }
 }

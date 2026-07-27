@@ -13,6 +13,17 @@ Each accelerable operation is its own backend trait (`ChannelCipherBackend`,
 + `BlockCtr` adapter for AES-only MCUs), so a hardware crypto peripheral can be
 plugged in for any subset while the rest stays in software.
 
+Those are the *hardware* seam. The **composition** seam is `PkcCrypto`: the same
+three direct-message operations behind a single `type Error`, so `DirectCipher<C>`
+— and every layer above it — names one type parameter and one error instead of
+three. `SoftwareCrypto` implements `PkcCrypto` directly; `ComposedPkc` builds one
+from three independent backends for a hardware/software mix, and its `PkcError`
+still records *which* backend faulted. The channel path deliberately keeps its own
+narrow seam (`ChannelCipher<B: ChannelCipherBackend>`, already a single
+parameter): folding it in would force a channel-only node to supply AES-CCM and
+X25519 implementations it never calls, and linking those costs roughly three times
+the channel path's code size.
+
 ## Features
 
 | Feature | Effect |
@@ -43,19 +54,54 @@ One error type per seam, so no variant is ever unreachable:
 | `KeyError` | building key material from raw bytes (`expand_psk`, `PublicKey::try_from`) |
 | `ChannelError<E>` | the channel (AES-CTR) cipher path |
 | `AeadError<E>` | an AEAD decrypt — `AuthFailed` versus `Backend` |
-| `DirectError<Ae, Ke, He>` | the composed direct-message (PKC) path |
+| `PkcError<Ae, Ke, He>` | which of a `ComposedPkc`'s three backends faulted |
+| `DirectError<E>` | the direct-message (PKC) path, over one backend error |
+| `DirectErrorKind` | a non-generic view of a `DirectError`, for callers that would rather not name `E` |
 
 Backend traits return their own bare `Error`; only `AeadBackend::ccm_decrypt` wraps
 it, because tag-verification failure is a protocol outcome rather than a backend
 fault. That, plus low-order-key rejection in `DirectCipher`, is what lets
-`SoftwareCrypto` set every `Error` to `Infallible` (the sole exception being
-`PayloadTooLong` on `ccm_encrypt`, which a ≤255-byte LoRa frame cannot reach).
+`SoftwareCrypto` keep `Infallible` on three of its four operations — the exception
+being `PayloadTooLong` on `ccm_encrypt`, which a ≤255-byte LoRa frame cannot reach,
+and which is therefore `SoftwareCrypto`'s single `PkcCrypto::Error`.
+
+`DirectError` carries **one** backend parameter, not three. The three-way
+distinction is not lost, it moved down into `PkcError`, where it costs upper layers
+nothing. `DirectError::kind()` yields a `DirectErrorKind` an upper layer can store
+in its own error enum without becoming generic — which is what keeps `AuthFailed`
+("someone is forging frames") distinguishable from `WeakPublicKey` ("this peer's
+key is unusable") instead of both collapsing into one opaque `Decrypt` variant.
 
 ## Nonce discipline
 
-AES-CTR and AES-CCM fail catastrophically on `(key, nonce)` reuse. Callers MUST
-supply a fresh CSPRNG `extra_nonce` per direct message and a `packet_id` unique per
-recipient (persisted across reboots). See the docs on `DirectCipher::encrypt`.
+AES-CTR and AES-CCM fail catastrophically on `(key, nonce)` reuse, and the PKC key
+is derived from *static* X25519 keys — it is constant for the lifetime of both
+devices. A repeated `(packet_id, extra_nonce)` pair is therefore a total, silent
+loss of confidentiality and integrity for the messages involved.
+
+Callers MUST supply a fresh CSPRNG `extra_nonce` per direct message and a
+`packet_id` unique per recipient **and monotonic across reboots** (so it needs
+non-volatile storage, which this sans-io crate cannot provide — see the layering
+note below).
+
+`ExtraNonce` is shaped to make misuse visible rather than convenient: it has no
+`Default` (there is no sensible default nonce) and no `From<u32>` (a nonce must not
+appear from an `into()`). `ExtraNonce::random` (feature `rng`) is the intended
+constructor and its bound is `rand_core::CryptoRng`, so a non-cryptographic
+generator does not compile; `ExtraNonce::from_csprng_u32` is the escape hatch for
+entropy from elsewhere, named so the obligation shows at the call site. `PacketId`
+likewise drops `Default` but keeps `From<u32>`, which the receive path needs to
+rebuild it from a parsed header.
+
+**Still unowned:** nothing in this crate can *enforce* packet-id uniqueness across
+reboots — that requires persistence, and this crate is sans-io by design. Until a
+layer above owns a reboot-safe id source, that obligation rests entirely on the
+caller. Treat it as an open item, not a solved problem.
+
+`rand_core` is re-exported as `meshtastic_crypto::rand_core` and pinned to the same
+major as `x25519-dalek`'s. Depend on the re-export: a second copy of `rand_core` in
+the graph would not satisfy the `CryptoRng` bound, and the resulting error is
+opaque.
 
 ## Testing
 

@@ -7,7 +7,11 @@
 //! * [`ChannelError`] — the channel (AES-CTR) cipher path.
 //! * [`AeadError`] — an AEAD decrypt, which has genuinely two outcomes:
 //!   tag-verification failure versus a backend fault.
-//! * [`DirectError`] — the composed direct-message (PKC) path.
+//! * [`PkcError`] — which of a [`ComposedPkc`](crate::ComposedPkc)'s three
+//!   fine-grained backends faulted.
+//! * [`DirectError`] — the composed direct-message (PKC) path, over a *single*
+//!   backend error parameter, plus [`DirectErrorKind`] for callers that would
+//!   rather not name it at all.
 //!
 //! Following the workspace convention, `defmt::Format` is gated behind `defmt`,
 //! and `Debug`, `Display` and `core::error::Error` all sit behind the additive
@@ -140,19 +144,70 @@ impl<E: core::error::Error + 'static> core::error::Error for AeadError<E> {
     }
 }
 
-/// Error from the direct-message (PKC) path, parameterised by the AEAD,
-/// key-agreement, and hash backend error types.
+/// Error from a [`ComposedPkc`](crate::ComposedPkc): which of the three
+/// fine-grained backends faulted.
+///
+/// This is the `Error` of a [`PkcCrypto`](crate::PkcCrypto) assembled from
+/// separate backends. Collapsing the direct path to a single error parameter does
+/// not discard the distinction — it moves it here, one level down, where it costs
+/// upper layers nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(any(feature = "debug", test), derive(Debug))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
-pub enum DirectError<Ae, Ke, He> {
+pub enum PkcError<Ae, Ke, He> {
     /// The AEAD (AES-256-CCM) backend reported a fault.
     Aead(Ae),
     /// The key-agreement (X25519) backend reported a fault.
     KeyAgreement(Ke),
     /// The hash (SHA-256) backend reported a fault.
     Hash(He),
+}
+
+#[cfg(any(feature = "debug", test))]
+impl<Ae, Ke, He> fmt::Display for PkcError<Ae, Ke, He>
+where
+    Ae: fmt::Display,
+    Ke: fmt::Display,
+    He: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Aead(e) => write!(f, "aead backend error: {e}"),
+            Self::KeyAgreement(e) => write!(f, "key-agreement backend error: {e}"),
+            Self::Hash(e) => write!(f, "hash backend error: {e}"),
+        }
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl<Ae, Ke, He> core::error::Error for PkcError<Ae, Ke, He>
+where
+    Ae: core::error::Error + 'static,
+    Ke: core::error::Error + 'static,
+    He: core::error::Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Aead(e) => Some(e),
+            Self::KeyAgreement(e) => Some(e),
+            Self::Hash(e) => Some(e),
+        }
+    }
+}
+
+/// Error from the direct-message (PKC) path, parameterised by the single
+/// [`PkcCrypto::Error`](crate::PkcCrypto::Error).
+///
+/// One backend parameter, not three: see [`crate::pkc`] for why. Use
+/// [`DirectError::kind`] to inspect the outcome without naming `E` at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum DirectError<E> {
+    /// The crypto backend reported a fault.
+    Backend(E),
     /// The output buffer was too small for `ciphertext + PKC overhead`.
     BufferTooSmall {
         /// Bytes required.
@@ -168,18 +223,66 @@ pub enum DirectError<Ae, Ke, He> {
     WeakPublicKey,
 }
 
+/// A backend-agnostic view of a [`DirectError`].
+///
+/// Exists so a caller can record or match on *what happened* without carrying the
+/// backend error parameter. That matters here specifically: [`Self::AuthFailed`]
+/// ("someone sent us a frame that does not authenticate") and
+/// [`Self::WeakPublicKey`] ("this peer's key is unusable") are security-relevant
+/// outcomes an operator needs distinguished, and the cheapest way for an upper
+/// layer to keep them is a non-generic type it can store in its own error enum.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum DirectErrorKind {
+    /// The crypto backend reported a fault (details dropped).
+    Backend,
+    /// The output buffer was too small.
+    BufferTooSmall,
+    /// The ciphertext was shorter than the PKC overhead.
+    CiphertextTooShort,
+    /// The authentication tag failed to verify.
+    AuthFailed,
+    /// The peer's X25519 public key was low-order / non-contributory.
+    WeakPublicKey,
+}
+
+impl<E> DirectError<E> {
+    /// Returns the backend-agnostic [`DirectErrorKind`] of this error.
+    #[must_use]
+    pub const fn kind(&self) -> DirectErrorKind {
+        match self {
+            Self::Backend(_) => DirectErrorKind::Backend,
+            Self::BufferTooSmall { .. } => DirectErrorKind::BufferTooSmall,
+            Self::CiphertextTooShort => DirectErrorKind::CiphertextTooShort,
+            Self::AuthFailed => DirectErrorKind::AuthFailed,
+            Self::WeakPublicKey => DirectErrorKind::WeakPublicKey,
+        }
+    }
+}
+
 #[cfg(any(feature = "debug", test))]
-impl<Ae, Ke, He> fmt::Display for DirectError<Ae, Ke, He>
-where
-    Ae: fmt::Display,
-    Ke: fmt::Display,
-    He: fmt::Display,
-{
+impl fmt::Display for DirectErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Backend => "crypto backend error",
+            Self::BufferTooSmall => "buffer too small",
+            Self::CiphertextTooShort => "ciphertext shorter than the pkc overhead",
+            Self::AuthFailed => "authentication tag verification failed",
+            Self::WeakPublicKey => "peer public key is low-order / non-contributory",
+        })
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl core::error::Error for DirectErrorKind {}
+
+#[cfg(any(feature = "debug", test))]
+impl<E: fmt::Display> fmt::Display for DirectError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Aead(e) => write!(f, "aead backend error: {e}"),
-            Self::KeyAgreement(e) => write!(f, "key-agreement backend error: {e}"),
-            Self::Hash(e) => write!(f, "hash backend error: {e}"),
+            Self::Backend(e) => write!(f, "crypto backend error: {e}"),
             Self::BufferTooSmall { needed, got } => {
                 write!(f, "buffer too small: need {needed} bytes, got {got}")
             }
@@ -191,17 +294,10 @@ where
 }
 
 #[cfg(any(feature = "debug", test))]
-impl<Ae, Ke, He> core::error::Error for DirectError<Ae, Ke, He>
-where
-    Ae: core::error::Error + 'static,
-    Ke: core::error::Error + 'static,
-    He: core::error::Error + 'static,
-{
+impl<E: core::error::Error + 'static> core::error::Error for DirectError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Aead(e) => Some(e),
-            Self::KeyAgreement(e) => Some(e),
-            Self::Hash(e) => Some(e),
+            Self::Backend(e) => Some(e),
             Self::BufferTooSmall { .. }
             | Self::CiphertextTooShort
             | Self::AuthFailed

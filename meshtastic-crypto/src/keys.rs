@@ -26,7 +26,12 @@ impl From<u32> for NodeNum {
 
 /// A per-packet identifier. Mixed into the AES nonce; MUST be unique per
 /// `(channel key, sender)` — see the nonce-reuse contract on the cipher types.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+///
+/// Deliberately **not** `Default`: a defaulted packet id is zero, and a zero (or
+/// reboot-restarting) id is exactly the nonce-reuse failure the cipher docs warn
+/// about. `From<u32>` is kept because the receive path legitimately reconstructs
+/// this from the parsed frame header.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(any(feature = "debug", test), derive(Debug))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PacketId(pub u32);
@@ -39,26 +44,62 @@ impl From<u32> for PacketId {
 
 /// The random 32-bit extra-nonce appended to a PKC direct message.
 ///
-/// MUST be a fresh CSPRNG value per message (never `0`, never a counter). With
-/// the `rng` feature, use `ExtraNonce::random` rather than constructing by hand.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+/// MUST be a fresh CSPRNG draw per message — never `0`, never a counter, and never
+/// restarted after a reboot. The PKC key is derived from *static* X25519 keys, so
+/// it is constant for the lifetime of both devices: a repeated
+/// `(packet_id, extra_nonce)` pair under that key is a total, silent loss of
+/// confidentiality and integrity for the affected messages.
+///
+/// The API is shaped to make that hard to get wrong:
+///
+/// * no `Default` — there is no such thing as a sensible default nonce;
+/// * no `From<u32>` — a nonce must never materialise from an `into()` on some
+///   integer that happened to be in scope;
+/// * [`ExtraNonce::random`] (feature `rng`) is the intended constructor, and its
+///   bound is [`rand_core::CryptoRng`], so a non-cryptographic generator does not
+///   type-check;
+/// * [`ExtraNonce::from_csprng_u32`] exists for callers whose entropy comes from
+///   elsewhere (a HAL TRNG that predates this `rand_core`, a test vector), and is
+///   named so the obligation is visible at the call site.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(any(feature = "debug", test), derive(Debug))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct ExtraNonce(pub u32);
+pub struct ExtraNonce(u32);
 
-impl From<u32> for ExtraNonce {
-    fn from(v: u32) -> Self {
-        Self(v)
+impl ExtraNonce {
+    /// Wraps a `u32` the caller has **already** drawn from a cryptographically
+    /// secure source.
+    ///
+    /// Prefer [`ExtraNonce::random`]. Use this only when the entropy genuinely
+    /// comes from somewhere else — a hardware TRNG whose `rand_core` version does
+    /// not match this crate's, or a fixed value in a test vector.
+    ///
+    /// The caller assumes the whole nonce-uniqueness obligation described on this
+    /// type. Passing a counter, a timestamp, or `0` is a security bug, not a style
+    /// choice.
+    #[must_use]
+    pub const fn from_csprng_u32(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the raw nonce value.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
     }
 }
 
 #[cfg(feature = "rng")]
 impl ExtraNonce {
-    /// Draws a fresh extra-nonce from a caller-provided RNG.
+    /// Draws a fresh extra-nonce from a caller-provided cryptographic RNG.
     ///
-    /// The core is otherwise RNG-free; this is a convenience so callers do not
-    /// hand-roll the (security-critical) randomness for PKC messages.
-    pub fn random<R: rand_core::RngCore>(rng: &mut R) -> Self {
+    /// The core is otherwise RNG-free (it reads no global entropy source); this is
+    /// the blessed way to satisfy the freshness obligation on this type.
+    ///
+    /// The bound is [`rand_core::CryptoRng`] rather than `RngCore`, so a fast
+    /// non-cryptographic generator is rejected at compile time. On target, pass the
+    /// HAL's TRNG.
+    pub fn random<R: rand_core::CryptoRng>(rng: &mut R) -> Self {
         Self(rng.next_u32())
     }
 }

@@ -12,6 +12,13 @@
 //! Modelling it there (and low-order-key rejection in [`crate::DirectCipher`])
 //! is what lets a pure-software backend set every `Error` to
 //! [`core::convert::Infallible`].
+//!
+//! These traits are the **hardware plug-in surface**. They are not what upper
+//! layers should be generic over: three independent `Error`s become three type
+//! parameters in every signature that composes them. For the direct-message path,
+//! compose them once into a [`PkcCrypto`](crate::PkcCrypto) — see [`crate::pkc`].
+//! The channel path needs only [`ChannelCipherBackend`], which is already a single
+//! parameter, so it has no such wrapper.
 
 use crate::error::AeadError;
 use crate::keys::{AesKey, PrivateKey, PublicKey};
