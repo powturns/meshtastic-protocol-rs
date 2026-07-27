@@ -72,6 +72,32 @@ in its own error enum without becoming generic — which is what keeps `AuthFail
 ("someone is forging frames") distinguishable from `WeakPublicKey` ("this peer's
 key is unusable") instead of both collapsing into one opaque `Decrypt` variant.
 
+## The channel path is unauthenticated
+
+Worth stating plainly, because it shapes what a caller may conclude. AES-CTR has no
+tag, so `ChannelCipher::decrypt` **cannot fail and cannot detect a wrong key** — it
+always returns bytes. `channel_wrong_key_yields_garbage_not_an_error` in
+`tests/roundtrip.rs` pins that behaviour: decrypting under the wrong key returns
+`Ok`, just with different bytes.
+
+So there is no way at this layer to decide whether a channel frame is genuine:
+
+- The cipher is **malleable**. Flipping a ciphertext bit flips the same plaintext
+  bit, so an attacker who knows the plaintext can rewrite it to chosen content. The
+  default channel key is a published constant, so knowing the key is the ordinary
+  case.
+- A frame's claimed sender is **unverified** — just an integer in the header.
+- Whatever a receiver uses to pick among hash-colliding channels is a heuristic. In
+  Meshtastic that is "do the decrypted bytes parse as a `Data` message with a known
+  portnum". Measured against the generated decoder, that filters wrong-key output by
+  only ~8 bits at 16-byte payloads rising to ~16 bits at the 233-byte maximum
+  (3.0e-3 down to 2.1e-5) — between 2^48 and 2^56 weaker than the PKC path's 64-bit
+  CCM tag, and worth nothing at all against an attacker, since CTR malleability lets
+  chosen plaintext be produced that parses perfectly.
+
+Only `DirectCipher` (PKC) authenticates. Treat a decrypted channel payload as
+confidential-to-PSK-holders and no more.
+
 ## Peer public keys
 
 PKC needs the *peer's* X25519 public key in both directions — to encrypt to them,

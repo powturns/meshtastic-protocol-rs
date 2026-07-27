@@ -42,6 +42,37 @@ contract ChannelCipher {
     @invariant Roundtrip
         -- decrypt(key, id, sender, encrypt(key, id, sender, p)) = p for a key and
         -- nonce inputs matching those used to encrypt.
+        --
+        -- Note what this does NOT pin down: the identity function satisfies it. A
+        -- conforming implementation that never encrypted anything would pass, which
+        -- is why Confidentiality below is stated separately.
+
+    @invariant Confidentiality
+        -- For a non-cleartext key the output must differ from the input. Stated
+        -- explicitly because Roundtrip alone cannot distinguish a working cipher
+        -- from a no-op, and a silent no-op means plaintext on the air.
+
+    @invariant Unauthenticated
+        -- **AES-CTR provides confidentiality only. It provides no integrity and no
+        -- origin authentication.** There is no tag, so `decrypt` cannot fail and
+        -- cannot report a wrong key: it always returns bytes. Verified in-repo by
+        -- `channel_wrong_key_yields_garbage_not_an_error`
+        -- (meshtastic-crypto/tests/roundtrip.rs), where decrypting under the wrong
+        -- key returns Ok and simply yields different bytes.
+        --
+        -- Consequences a caller must not paper over:
+        --   * The cipher is malleable. CTR is a keystream XOR, so flipping
+        --     ciphertext bit i flips plaintext bit i. An attacker who knows or
+        --     guesses any plaintext can rewrite it to chosen content — and the
+        --     default channel key is a published constant, so "knows the key" is
+        --     the normal case, not the exceptional one.
+        --   * `header.from` on a channel frame is an attacker-chosen integer with
+        --     no cryptographic binding whatsoever.
+        --   * Deciding whether a channel frame is "genuine" is therefore impossible
+        --     at this layer. Whatever the receive flow uses to pick a channel is a
+        --     heuristic, not a verification — see receive.allium.
+        --
+        -- Only the direct-message (PKC) path authenticates, via the CCM tag.
 }
 
 -- Derivation of a usable channel key from a configured PSK, and of the 1-byte

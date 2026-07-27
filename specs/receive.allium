@@ -24,6 +24,12 @@
 -- Channel-hash collisions: a 1-byte hash can match more than one configured
 -- channel, so on receive the node tries decryption + decode against each matching
 -- channel in configured order and accepts the first that decodes.
+--
+-- What "decodes" means matters, because AES-CTR has no tag and so cannot fail:
+-- acceptance is a protobuf-parse heuristic, not a verification. A delivered channel
+-- frame is confidential-to-PSK-holders and nothing more — no integrity, no origin
+-- authentication, and header.from unverified. Only the PKC branch authenticates.
+-- The predicate and its false-accept rate are spelled out on ClassifyInboundFrame.
 
 use "./domain.allium" as mesh
 
@@ -163,8 +169,9 @@ rule ClassifyInboundFrame {
                 frame.discard_reason = undecryptable
         else if (frame.is_for_us or frame.is_broadcast)
             and local.channels_matching(frame.header.channel_hash).count > 0:
-            -- Channel message: try each matching channel; accept the first that
-            -- decodes. If none decode, the frame is undecryptable.
+            -- Channel message: try each matching channel; accept the first whose
+            -- output satisfies `plausible_data` (see the guidance — it is a parse
+            -- check, not an authentication). If none do, the frame is undecryptable.
             if decoding != null:
                 frame.status = decrypted
                 frame.channel = decoding
@@ -186,6 +193,50 @@ rule ClassifyInboundFrame {
         -- uses X25519 ECDH (our private key + the sender's public key), SHA-256,
         -- then AES-256-CCM with an 8-byte auth tag; a frame whose tag fails to
         -- verify is undecryptable.
+        --
+        -- THE ACCEPTANCE PREDICATE. `plausible_data(bytes)` is the whole basis on
+        -- which a channel frame is accepted, and it must be written down because it
+        -- is weaker than it looks. AES-CTR has no tag, so "decryption failed" does
+        -- not exist (see crypto.allium @invariant Unauthenticated): every candidate
+        -- key produces bytes. The only filter is that those bytes parse:
+        --
+        --     plausible_data(b) =
+        --         decodes(b) as Data
+        --         and portnum != 0                      -- UNKNOWN_APP
+        --         and no trailing unconsumed bytes
+        --
+        -- This is a HEURISTIC with a non-zero false-accept rate, not a verification.
+        --
+        -- Against random bytes (which is what a wrong-key CTR decrypt produces) the
+        -- rate was MEASURED against the generated Data decoder, not estimated —
+        -- 200k trials per length, 4M for the two longest:
+        --
+        --     payload length   false-accept rate   ~bits
+        --      16 bytes          3.0e-3             8.4
+        --      32                1.1e-3             9.9
+        --      64                3.2e-4            11.6
+        --     128                1.6e-4            12.6
+        --     200                2.5e-5            15.3
+        --     233 (max)          2.1e-5            15.6
+        --
+        -- So a short frame is filtered by only ~8 bits, a full-length one by ~16.
+        -- Longer frames fare better because every byte must keep tiling into
+        -- in-bounds fields. With k hash-colliding channels the rate multiplies by k.
+        -- Compare the PKC path's 64-bit CCM tag: this is between 2^48 and 2^56 times
+        -- weaker.
+        --
+        -- Against an ATTACKER it is worth nothing at all. CTR is malleable, so
+        -- chosen plaintext that parses perfectly can be produced at will.
+        --
+        -- So a delivered channel frame means "these bytes parsed under a key we
+        -- hold", never "this came from the node in header.from" and never "these
+        -- bytes are what the sender wrote". Only the PKC branch authenticates.
+        --
+        -- The firmware's own predicate additionally rejects an unlicensed
+        -- TEXT_MESSAGE_APP addressed directly to us (its legacy-DM rejection, which
+        -- forces text DMs through PKC). That rule is recorded here as pending
+        -- confirmation against a pinned firmware commit rather than modelled above,
+        -- because it was read from a moving branch — see the interop task.
         --
         -- The sender's public key comes from `local.peer_key(header.from)`, the
         -- application-supplied port — it is NOT on the wire, and this library never
@@ -277,10 +328,27 @@ surface FrameReception {
     provides:
         RadioFrameReceived(radio, header, ciphertext_length, rx_snr, rx_rssi, rx_time)
 
-    @guarantee UndecryptableFramesNotDelivered
-        -- Frames not addressed to this node / one of its channels, or which
-        -- cannot be decrypted, are discarded rather than delivered to the
-        -- application. The discard reason is observable via FrameDiagnostics.
+    @guarantee UnparseableFramesNotDelivered
+        -- Frames not addressed to this node / one of its channels, and frames whose
+        -- decrypted bytes do not parse as a Data message, are discarded rather than
+        -- delivered. The discard reason is observable via FrameDiagnostics.
+        --
+        -- Deliberately named for what it does. It is NOT an integrity guarantee, and
+        -- an earlier wording ("undecryptable frames not delivered") implied one it
+        -- cannot back: on the channel path there is no such thing as a failed
+        -- decryption, only bytes that did not parse. A forged or bit-flipped channel
+        -- frame that still parses IS delivered. Only the PKC branch, backed by the
+        -- CCM tag, rejects frames on cryptographic grounds.
+
+    @guidance
+        -- What an application may conclude from a delivered frame differs sharply by
+        -- scheme, and the difference is not currently visible on the
+        -- DeliveredMessages surface — a gap worth closing:
+        --   * pkc              — authentic, and from the holder of the peer private
+        --                        key whose public key we hold. No replay protection.
+        --   * channel_symmetric — confidential to PSK holders only. No integrity, no
+        --                        origin authentication; header.from is unverified.
+        --   * cleartext        — no protection of any kind.
 
     @guarantee ListenWindowOwnedByTransport
         -- The sans-io protocol core owns no timer. The RX listen-window duration
