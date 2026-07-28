@@ -161,11 +161,30 @@ Before considering any change done, it must pass:
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 ```
+
+plus a bare-metal build per target family (`thumbv7em-none-eabihf`,
+`thumbv6m-none-eabi`, `riscv32imc-unknown-none-elf`) on default *and* feature
+builds. `.github/workflows/ci.yml` runs all of it, including an MSRV job; the
+workflow and this list mirror each other on purpose, so change both together.
+`allium check specs/` is **not** in CI (the CLI is unpublished) and remains
+hand-run — a green CI run does not mean the specs were checked.
 
 - **Never** silence a lint with a blanket `#[allow(...)]` to make the build
   pass. Fix the underlying issue. A narrowly-scoped `#[allow]` with a comment
   explaining *why* is acceptable only when the lint is a genuine false positive.
+  The one standing exception is the generated-protobuf module in
+  `meshtastic-proto/src/lib.rs`. Note its lints must be named individually:
+  `[workspace.lints]` sets `missing_docs`/`unreachable_pub` to **deny**, and the
+  `warnings` group only contains lints still at warn level, so `allow(warnings)`
+  does not reach a denied lint.
+- **Lint levels live in `[workspace.lints]`, never in `RUSTFLAGS`.** `RUSTFLAGS`
+  reaches dependencies, so `-D warnings` there fails the build over warnings in
+  crates we do not own. The no-panic policy is the deliberate exception: it sits in
+  each crate root, because a crate-root attribute governs the library and its inline
+  `#[cfg(test)]` modules without reaching `tests/`, `examples/` or `build.rs` —
+  exactly the boundary *Panics* draws.
 - **Never** leave `cargo fmt` output uncommitted — formatting is not optional.
 - **The default build is `no_std` *and* no-alloc.** Library code uses `core::`
   only; it must not import `std::`, and must not require an allocator (no

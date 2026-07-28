@@ -87,7 +87,7 @@ struct Target {
 /// Returns the [`FileDescriptorSet`] the field set was derived from, so the
 /// caller can feed the *same* parse to codegen rather than compiling the proto
 /// set a second time.
-pub fn apply(
+pub(crate) fn apply(
     generator: &mut Generator,
     package: &str,
     options_dir: &str,
@@ -210,7 +210,7 @@ fn compile_fdset(include: &str, protos: &[&str]) -> FileDescriptorSet {
 /// Synthetic oneofs (how proto3 encodes `optional`) are skipped: micropb lowers
 /// those to plain optional fields, so configuring one would raise an "unused
 /// configuration path" warning and break the zero-warning invariant.
-pub fn derive_paths(fds: &FileDescriptorSet, package: &str) -> DerivePaths {
+pub(crate) fn derive_paths(fds: &FileDescriptorSet, package: &str) -> DerivePaths {
     fn walk(msg: &DescriptorProto, path: &mut Vec<String>, package: &str, out: &mut DerivePaths) {
         if msg.options.as_ref().and_then(|o| o.map_entry) == Some(true) {
             return;
@@ -308,12 +308,12 @@ fn has_hazzer(msg: &DescriptorProto) -> bool {
 
 /// Generated types split by whether micropb's unconditional `Debug` was removed.
 #[derive(Default)]
-pub struct DerivePaths {
+pub(crate) struct DerivePaths {
     /// Messages and oneof enums — `Debug` was stripped, so gate it back on.
-    pub debuggable: Vec<String>,
+    pub(crate) debuggable: Vec<String>,
     /// Hazzers and proto-enum newtypes — `Debug` is unconditional and immovable,
     /// so these must *not* receive a second derive.
-    pub plain: Vec<String>,
+    pub(crate) plain: Vec<String>,
 }
 
 /// Flatten a descriptor set into a field list.

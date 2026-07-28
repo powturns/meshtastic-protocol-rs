@@ -1,6 +1,59 @@
 [workspace]
-resolver = "2"
-members = [
-	"meshtastic-micropb",
-	"meshtastic-crypto"
-]
+# Resolver 3 is MSRV-aware: it will not pick a dependency version that requires a
+# newer rustc than `rust-version` below. That pairing is the point — declaring an
+# MSRV without resolver 3 leaves `cargo update` free to break it.
+resolver = "3"
+members = ["meshtastic-proto", "meshtastic-crypto"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# MSRV, derived rather than guessed: the highest `rust-version` declared anywhere in
+# the dependency graph is micropb / micropb-gen 0.6.0 at 1.88.0 (heapless 0.9.3 is
+# 1.87; everything else is <= 1.85). Edition 2024 alone needs only 1.85. Re-derive with
+#
+#   cargo metadata --format-version 1 --all-features \
+#     | jq -r '.packages[]|select(.rust_version)|"\(.rust_version)\t\(.name)"' | sort -V | tail
+#
+# This is the dependencies' own *claim*; the `msrv` CI job is what proves it compiles.
+# Raise this only with that job green, and treat a raise as a breaking change.
+rust-version = "1.88"
+repository = "https://github.com/powturns/meshtastic-protocol-rs"
+keywords = ["meshtastic", "lora", "mesh", "embedded", "no-std"]
+categories = ["embedded", "no-std", "network-programming"]
+
+# Versions live here so the crates cannot drift apart. Two of these are load-bearing:
+#
+# * `micropb` (runtime) and `micropb-gen` (codegen) must stay in lockstep — generated
+#   code is compiled against the runtime, so a mismatched pair is a compile error at
+#   best and a wire-format difference at worst.
+# * `heapless` must be ONE version across the workspace. The generated protobuf types
+#   expose `heapless::Vec`/`String` in public signatures, so two majors in the graph
+#   would mean a caller's `heapless::Vec` is a different type from ours.
+[workspace.dependencies]
+defmt = { version = "1", default-features = false }
+heapless = { version = "0.9", default-features = false }
+micropb = { version = "0.6.0", default-features = false }
+micropb-gen = "0.6.0"
+
+[workspace.lints.rust]
+# Deny rather than warn, on purpose. These are applied per-package, so unlike
+# `RUSTFLAGS=-D warnings` they cannot fail the build over a warning in a dependency —
+# and at deny level a plain `cargo build` enforces them, not just the clippy gate.
+#
+# The crate roots also carry `#![deny(unsafe_code)]`; here it additionally covers
+# build scripts, examples and tests, which crate-root attributes do not reach.
+unsafe_code = "deny"
+missing_docs = "deny"
+unreachable_pub = "deny"
+
+# NOTE: the no-panic policy (CLAUDE.md *Panics*) is deliberately NOT here. Cargo
+# applies `[lints]` to every target in a package, including integration tests, where
+# `.unwrap()` is explicitly permitted. Those lints live in each crate's `lib.rs`
+# instead: a crate-root attribute governs the library and its inline `#[cfg(test)]`
+# modules, and does not reach `tests/`, `examples/` or `build.rs`. That is precisely
+# the boundary CLAUDE.md draws, so it is enforced where it lands correctly rather
+# than blanket-allowed back open in eight test files.
+[workspace.lints.clippy]
+# A `mod.rs`-free layout is already the convention here; keep it enforced.
+mod_module_files = "deny"

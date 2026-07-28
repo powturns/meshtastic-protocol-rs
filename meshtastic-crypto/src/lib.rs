@@ -24,6 +24,34 @@
 #![no_std]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
+// CLAUDE.md *Panics*, mechanised. A panic on a microcontroller is a device reset, so
+// these are denied rather than discouraged. Deliberately here at the crate root and
+// not in `[workspace.lints]`: Cargo applies workspace lints to every target in the
+// package, whereas a crate-root attribute governs the library and its inline
+// `#[cfg(test)]` modules only — it does not reach `tests/`, `examples/` or
+// `build.rs`, which CLAUDE.md exempts. `cfg_attr(test, ...)` re-opens them for the
+// unit tests below.
+//
+// The sanctioned exception (`.expect("<invariant the type system can't express>")`)
+// needs a scoped `#[allow(clippy::expect_used, reason = "...")]` at the use site.
+// That is the intent: the exception should cost a visible line, not be free.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
 
 mod adapter;
 mod channel;

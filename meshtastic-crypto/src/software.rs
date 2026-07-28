@@ -148,8 +148,8 @@ impl Sha256Backend for SoftwareCrypto {
 
 // --- Unified PKC seam ----------------------------------------------------------
 
-/// `SoftwareCrypto` implements [`PkcCrypto`] directly, so the all-software case
-/// needs no [`ComposedPkc`](crate::ComposedPkc) adapter.
+/// `SoftwareCrypto` implements [`PkcCrypto`](crate::pkc::PkcCrypto) directly, so the
+/// all-software case needs no [`ComposedPkc`](crate::ComposedPkc) adapter.
 ///
 /// The single `Error` is [`PayloadTooLong`], not `Infallible`: three of the four
 /// operations genuinely cannot fail, but `ccm_encrypt` can report an over-long

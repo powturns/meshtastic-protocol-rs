@@ -1,26 +1,32 @@
 [package]
 name = "meshtastic-proto"
-version = "0.1.0"
-edition = "2024"
+description = "Meshtastic protobuf types for no_std, no-alloc targets"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 # no_std + no-alloc protobuf runtime. Default features (encode/decode/enable-64bit)
 # are already no_std/no-alloc; container-heapless-0-9 wires the container traits
 # onto heapless 0.9 types so generated messages use fixed-capacity storage.
-micropb = { version = "0.6.0", default-features = false, features = [
+micropb = { workspace = true, features = [
 	"encode",
 	"decode",
 	"enable-64bit",
 	"container-heapless-0-9",
 ] }
-heapless = { version = "0.9", default-features = false }
+heapless = { workspace = true }
 
 # Only linked by the `defmt` feature; the generated types derive `defmt::Format`
 # so a firmware can log protocol messages on target.
-defmt = { version = "1", optional = true }
+defmt = { workspace = true, optional = true }
 
 [build-dependencies]
-micropb-gen = "0.6.0"
+micropb-gen = { workspace = true }
 # `protox` parses the .proto set in pure Rust (no `protoc` on the build host);
 # `prost` re-encodes the resulting descriptor set so micropb-gen can consume it.
 prost = "0.14.4"
@@ -50,3 +56,6 @@ debug = []
 # `core::fmt` is not affordable. Requires heapless's matching impls.
 defmt = ["dep:defmt", "heapless/defmt"]
 std = ["debug"]
+
+[lints]
+workspace = true

@@ -1,0 +1,124 @@
+name: CI
+
+# Mirrors the hand-run gate in CLAUDE.md (*Non-negotiables*). If you change one,
+# change the other — the whole point is that they cannot drift.
+#
+# Deliberately uses plain `rustup`/`cargo` (preinstalled on GitHub runners) and only
+# one third-party action, `actions/checkout`. A firmware crypto library should not
+# grow a marketplace-action supply chain to test itself.
+#
+# NOT covered here, and still hand-run: `allium check specs/`. The CLI is not
+# published, so CI cannot install it. Do not read a green run as "the specs are
+# checked".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # NOT setting `RUSTFLAGS: -D warnings`. RUSTFLAGS reaches *dependencies* too, so a
+  # warning in someone else's crate — or a new rustc lint firing on one — would fail
+  # our build for something we cannot fix. Our own crates are held to the bar by
+  # `[workspace.lints]` (deny-level, applied per-package) plus clippy's explicit
+  # `-D warnings`, which cargo passes only to workspace members.
+
+jobs:
+  gate:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The .proto set is a submodule; without it build.rs has nothing to read.
+          submodules: recursive
+
+      - name: Install stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+      # The default feature set is what ships on the device, and a green host test run
+      # does not prove it still builds.
+      - run: cargo build --workspace
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Keep in step with `rust-version` in the root Cargo.toml. That value is derived
+      # from the dependency graph's declared MSRVs; this job is what proves it.
+      - name: Install 1.88
+        run: rustup toolchain install 1.88 --profile minimal
+
+      # Library targets only, not --all-targets. MSRV is a promise about *consuming*
+      # these crates; dev-dependencies used by the test suite are free to need newer
+      # rustc, and holding them to 1.88 would be a promise nobody asked for.
+      - run: cargo +1.88 check --workspace --all-features
+
+  cross:
+    name: ${{ matrix.target }} (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The three bare-metal families this workspace targets: ARMv7E-M with FPU
+        # (nRF52840 / ESP32-class Cortex-M), ARMv6-M without (RP2040), and RISC-V
+        # (ESP32-C3). ARMv6-M matters most: it has no hardware division and the
+        # narrowest atomics, so it catches assumptions the others let through.
+        target:
+          - thumbv7em-none-eabihf
+          - thumbv6m-none-eabi
+          - riscv32imc-unknown-none-elf
+        features:
+          # Bare default: no_std + no-alloc, no crypto backend linked.
+          - ""
+          # The realistic firmware build.
+          - "software,defmt"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install stable + ${{ matrix.target }}
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+
+      # `--no-default-features` is redundant today (default = []) but is the thing that
+      # would catch a default feature being added that quietly requires std.
+      - name: Build meshtastic-crypto
+        run: |
+          cargo build -p meshtastic-crypto --target ${{ matrix.target }} \
+            --no-default-features ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+
+      # meshtastic-proto's feature names differ (no `software`), so it is built
+      # separately rather than forcing a shared matrix axis that does not exist.
+      - name: Build meshtastic-proto
+        run: |
+          cargo build -p meshtastic-proto --target ${{ matrix.target }} --no-default-features
+          cargo build -p meshtastic-proto --target ${{ matrix.target }} \
+            --no-default-features --features defmt
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install stable
+        run: rustup toolchain install stable --profile minimal
+
+      # Broken intra-doc links are the most common rot in a crate documented as heavily
+      # as this one. RUSTDOCFLAGS, not RUSTFLAGS — rustdoc ignores the latter.
+      - run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
