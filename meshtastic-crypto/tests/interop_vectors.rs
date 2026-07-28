@@ -75,12 +75,22 @@ fn frozen_channel_aes128_vector_is_stable() {
     // Encrypt must reproduce the frozen bytes exactly.
     let mut buf = [0u8; 44];
     buf.copy_from_slice(PLAINTEXT);
-    cipher.encrypt(&key, PACKET_ID, SENDER, &mut buf).unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PACKET_ID, SENDER, &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(buf, FROZEN_CHANNEL_AES128, "channel wire format changed");
 
     // And decrypt must recover the plaintext from them.
     let mut buf = FROZEN_CHANNEL_AES128;
-    cipher.decrypt(&key, PACKET_ID, SENDER, &mut buf).unwrap();
+    assert!(
+        cipher
+            .decrypt(&key, PACKET_ID, SENDER, &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(&buf[..], PLAINTEXT);
 }
 
@@ -91,15 +101,21 @@ fn frozen_channel_aes256_vector_is_stable() {
 
     let mut buf = [0u8; 44];
     buf.copy_from_slice(PLAINTEXT);
-    cipher
-        .encrypt(&key, PacketId(1), NodeNum(2), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(1), NodeNum(2), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(buf, FROZEN_CHANNEL_AES256, "channel wire format changed");
 
     let mut buf = FROZEN_CHANNEL_AES256;
-    cipher
-        .decrypt(&key, PacketId(1), NodeNum(2), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .decrypt(&key, PacketId(1), NodeNum(2), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(&buf[..], PLAINTEXT);
 }
 

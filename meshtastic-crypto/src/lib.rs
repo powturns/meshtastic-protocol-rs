@@ -5,7 +5,9 @@
 //!
 //! * **Channel (group) messages** — AES-CTR (128 or 256), unauthenticated and
 //!   length-preserving, keyed by the channel pre-shared key. See
-//!   [`ChannelCipher`], [`expand_psk`], [`channel_hash`].
+//!   [`ChannelCipher`], [`expand_psk`], [`channel_hash`]. A cleartext channel key
+//!   is legal, so both operations report an [`EncryptOutcome`] rather than
+//!   passing the payload through in silence.
 //! * **Direct messages (PKC)** — X25519 ECDH → SHA-256 → AES-256-CCM (an AEAD),
 //!   adding [`PKC_OVERHEAD`] bytes. See [`DirectCipher`].
 //!
@@ -65,7 +67,7 @@ mod software;
 mod traits;
 
 pub use adapter::BlockCtr;
-pub use channel::{ChannelCipher, channel_hash, expand_psk};
+pub use channel::{ChannelCipher, EncryptOutcome, channel_hash, expand_psk};
 #[cfg(feature = "software")]
 pub use direct::SoftwareDirectCipher;
 pub use direct::{DirectCipher, DirectResult};

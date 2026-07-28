@@ -120,9 +120,12 @@ fn channel_ciphertext_matches_firmware() {
         let packet_id = PacketId(u64::from_str_radix(packet_id, 16).expect("hex id") as u32);
 
         let mut buf = unhex(plaintext);
-        cipher
-            .encrypt(&key, packet_id, from, &mut buf)
-            .expect("software backend is infallible here");
+        assert!(
+            cipher
+                .encrypt(&key, packet_id, from, &mut buf)
+                .expect("software backend is infallible here")
+                .is_encrypted()
+        );
 
         assert_eq!(
             buf,

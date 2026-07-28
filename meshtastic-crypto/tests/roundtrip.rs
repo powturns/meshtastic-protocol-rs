@@ -3,8 +3,9 @@
 
 use hex_literal::hex;
 use meshtastic_crypto::{
-    ChannelCipher, ChannelKey, DirectError, ExtraNonce, MAX_CHANNEL_PLAINTEXT, MAX_PKC_PLAINTEXT,
-    NodeNum, PacketId, PrivateKey, PublicKey, SoftwareDirectCipher, channel_hash, expand_psk,
+    ChannelCipher, ChannelKey, DirectError, EncryptOutcome, ExtraNonce, MAX_CHANNEL_PLAINTEXT,
+    MAX_PKC_PLAINTEXT, NodeNum, PacketId, PrivateKey, PublicKey, SoftwareDirectCipher,
+    channel_hash, expand_psk,
 };
 
 // RFC 7748 keypairs, reused so both DM endpoints have known keys.
@@ -21,13 +22,19 @@ fn channel_roundtrip_aes128() {
     let key = expand_psk(&[0x01]).unwrap(); // default AES-128 channel
     let plain = *b"hello, meshtastic mesh network!!";
     let mut buf = plain;
-    cipher
-        .encrypt(&key, PacketId(42), NodeNum(0x1122_3344), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(42), NodeNum(0x1122_3344), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_ne!(buf, plain, "ciphertext should differ from plaintext");
-    cipher
-        .decrypt(&key, PacketId(42), NodeNum(0x1122_3344), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .decrypt(&key, PacketId(42), NodeNum(0x1122_3344), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(buf, plain);
 }
 
@@ -37,26 +44,141 @@ fn channel_roundtrip_aes256() {
     let key = expand_psk(&[0x09; 32]).unwrap();
     let plain = *b"another payload for AES-256 chan";
     let mut buf = plain;
-    cipher
-        .encrypt(&key, PacketId(7), NodeNum(9), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(7), NodeNum(9), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_ne!(buf, plain);
-    cipher
-        .decrypt(&key, PacketId(7), NodeNum(9), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .decrypt(&key, PacketId(7), NodeNum(9), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(buf, plain);
 }
 
 #[test]
-fn channel_cleartext_is_noop() {
+fn channel_cleartext_is_a_noop_and_says_so() {
+    // The no-op itself is not the hazard — a cleartext channel is legal Meshtastic
+    // configuration. The hazard is a caller that cannot tell it happened, so the
+    // outcome is asserted alongside the buffer.
     let cipher = ChannelCipher::software();
     let key = expand_psk(&[]).unwrap(); // Cleartext
     let plain = *b"in the clear";
     let mut buf = plain;
-    cipher
-        .encrypt(&key, PacketId(1), NodeNum(1), &mut buf)
-        .unwrap();
+    assert_eq!(
+        cipher
+            .encrypt(&key, PacketId(1), NodeNum(1), &mut buf)
+            .unwrap(),
+        EncryptOutcome::SentInClear,
+    );
     assert_eq!(buf, plain, "cleartext channel must not alter the buffer");
+
+    // And on the receive side: nothing was applied, so the frame arrived
+    // unprotected rather than merely unauthenticated.
+    assert_eq!(
+        cipher
+            .decrypt(&key, PacketId(1), NodeNum(1), &mut buf)
+            .unwrap(),
+        EncryptOutcome::SentInClear,
+    );
+    assert_eq!(buf, plain);
+}
+
+#[test]
+fn channel_encrypt_outcome_reports_the_key_path_exactly() {
+    // crypto.allium's EncryptOutcomeReported: `sent_in_clear` exactly when the key
+    // is cleartext, `encrypted` otherwise — for both key sizes, and for the empty
+    // buffer, where no keystream byte is consumed and the two cases are otherwise
+    // indistinguishable.
+    let cipher = ChannelCipher::software();
+    let (id, sender) = (PacketId(3), NodeNum(4));
+
+    for key in [
+        expand_psk(&[0x01]).unwrap(),     // AES-128
+        expand_psk(&[0x09; 32]).unwrap(), // AES-256
+    ] {
+        let mut buf = *b"payload";
+        assert_eq!(
+            cipher.encrypt(&key, id, sender, &mut buf).unwrap(),
+            EncryptOutcome::Encrypted,
+        );
+        assert_eq!(
+            cipher.encrypt(&key, id, sender, &mut []).unwrap(),
+            EncryptOutcome::Encrypted,
+            "an empty buffer must not be mistaken for a cleartext channel",
+        );
+    }
+
+    let clear = expand_psk(&[0x00]).unwrap();
+    assert_eq!(
+        cipher.encrypt(&clear, id, sender, &mut []).unwrap(),
+        EncryptOutcome::SentInClear,
+    );
+    assert!(
+        cipher
+            .encrypt(&clear, id, sender, &mut [])
+            .unwrap()
+            .is_in_clear()
+    );
+}
+
+#[test]
+fn channel_encrypt_applied_twice_transmits_plaintext() {
+    // The involution hazard from crypto.allium, pinned so it stays a documented
+    // property rather than a surprise: a retry path that re-encrypts an
+    // already-encrypted buffer puts the payload on the air in the clear, and the
+    // outcome still reads `Encrypted` because it reports the key path, not the
+    // buffer's state. Nothing at this layer can detect it — hence the doc warning
+    // on `ChannelCipher` and this test as its evidence.
+    let cipher = ChannelCipher::software();
+    let key = expand_psk(&[0x01]).unwrap();
+    let plain = *b"double-encrypted is plaintext";
+    let mut buf = plain;
+
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(5), NodeNum(6), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
+    assert_ne!(buf, plain);
+    assert_eq!(
+        cipher
+            .encrypt(&key, PacketId(5), NodeNum(6), &mut buf)
+            .unwrap(),
+        EncryptOutcome::Encrypted,
+        "the outcome cannot see the buffer's state — that is the hazard",
+    );
+    assert_eq!(
+        buf, plain,
+        "encrypting twice restores the plaintext: CTR is an involution",
+    );
+
+    // The property the receive-side trial-decrypt loop relies on, stated in its own
+    // terms: a wrong candidate key can be undone by re-applying it, so the loop
+    // needs no scratch copy of the frame.
+    let wrong = expand_psk(&[0x02]).unwrap();
+    assert!(
+        cipher
+            .decrypt(&wrong, PacketId(5), NodeNum(6), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
+    assert_ne!(buf, plain);
+    assert!(
+        cipher
+            .decrypt(&wrong, PacketId(5), NodeNum(6), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
+    assert_eq!(
+        buf, plain,
+        "re-applying the same key must restore the buffer"
+    );
 }
 
 #[test]
@@ -176,13 +298,19 @@ fn channel_roundtrip_at_max_frame_plaintext() {
     let plain: [u8; MAX_CHANNEL_PLAINTEXT] = core::array::from_fn(|i| (i % 251) as u8);
 
     let mut buf = plain;
-    cipher
-        .encrypt(&key, PacketId(0xFFFF_FFFF), NodeNum(0xFFFF_FFFF), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(0xFFFF_FFFF), NodeNum(0xFFFF_FFFF), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_ne!(buf, plain);
-    cipher
-        .decrypt(&key, PacketId(0xFFFF_FFFF), NodeNum(0xFFFF_FFFF), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .decrypt(&key, PacketId(0xFFFF_FFFF), NodeNum(0xFFFF_FFFF), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_eq!(buf, plain);
 }
 
@@ -190,9 +318,12 @@ fn channel_roundtrip_at_max_frame_plaintext() {
 fn channel_empty_buffer_is_a_noop_not_an_error() {
     let cipher = ChannelCipher::software();
     let key = expand_psk(&[0x01]).unwrap();
-    cipher
-        .encrypt(&key, PacketId(1), NodeNum(1), &mut [])
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(1), NodeNum(1), &mut [])
+            .unwrap()
+            .is_encrypted()
+    );
 }
 
 #[test]
@@ -290,22 +421,28 @@ fn channel_wrong_key_yields_garbage_not_an_error() {
     let plain = *b"authentic channel payload";
 
     let mut buf = plain;
-    cipher
-        .encrypt(
-            &expand_psk(&[0x01]).unwrap(),
-            PacketId(1),
-            NodeNum(1),
-            &mut buf,
-        )
-        .unwrap();
-    cipher
-        .decrypt(
-            &expand_psk(&[0x02]).unwrap(),
-            PacketId(1),
-            NodeNum(1),
-            &mut buf,
-        )
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(
+                &expand_psk(&[0x01]).unwrap(),
+                PacketId(1),
+                NodeNum(1),
+                &mut buf,
+            )
+            .unwrap()
+            .is_encrypted()
+    );
+    assert!(
+        cipher
+            .decrypt(
+                &expand_psk(&[0x02]).unwrap(),
+                PacketId(1),
+                NodeNum(1),
+                &mut buf,
+            )
+            .unwrap()
+            .is_encrypted()
+    );
 
     assert_ne!(buf, plain, "wrong key must not recover the plaintext");
 }
@@ -317,12 +454,18 @@ fn channel_wrong_packet_id_yields_garbage() {
     let plain = *b"nonce-bound payload";
 
     let mut buf = plain;
-    cipher
-        .encrypt(&key, PacketId(1), NodeNum(1), &mut buf)
-        .unwrap();
-    cipher
-        .decrypt(&key, PacketId(2), NodeNum(1), &mut buf)
-        .unwrap();
+    assert!(
+        cipher
+            .encrypt(&key, PacketId(1), NodeNum(1), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
+    assert!(
+        cipher
+            .decrypt(&key, PacketId(2), NodeNum(1), &mut buf)
+            .unwrap()
+            .is_encrypted()
+    );
     assert_ne!(buf, plain, "ciphertext must be bound to the packet id");
 }
 

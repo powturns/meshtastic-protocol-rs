@@ -6,6 +6,50 @@ use crate::keys::{AesKey, ChannelHash, ChannelKey, NodeNum, PacketId};
 use crate::nonce::channel_iv;
 use crate::traits::ChannelCipherBackend;
 
+/// What a channel cipher operation actually did to the buffer.
+///
+/// Returned by [`ChannelCipher::encrypt`] and [`ChannelCipher::decrypt`] because
+/// "it returned `Ok`" is not enough information on this path: a
+/// [`ChannelKey::Cleartext`] key makes both operations a no-op, and a caller that
+/// cannot distinguish that from real encryption cannot tell a frame it is about to
+/// transmit encrypted from one about to go out in the clear. By the time anything
+/// else could notice, the plaintext is already on the air — so the distinction has
+/// to be in the return value.
+///
+/// The type is `#[must_use]`, which is the point: `cipher.encrypt(..)?;` as a bare
+/// statement warns. Silence has to be spelled `let _ = ...`.
+///
+/// Cleartext channels are legal Meshtastic configuration, so
+/// [`SentInClear`](Self::SentInClear) is an outcome and not an error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[must_use]
+pub enum EncryptOutcome {
+    /// A keystream was applied under a real AES key: on [`ChannelCipher::encrypt`]
+    /// the buffer now holds ciphertext, on [`ChannelCipher::decrypt`] it holds the
+    /// recovered plaintext.
+    Encrypted,
+    /// The channel key was [`ChannelKey::Cleartext`], so the buffer was left
+    /// untouched — it will be transmitted in the clear, or (on the receive side) it
+    /// arrived in the clear. Not an error, but the caller must be able to see it.
+    SentInClear,
+}
+
+impl EncryptOutcome {
+    /// `true` when a real AES keystream was applied.
+    #[must_use]
+    pub const fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted)
+    }
+
+    /// `true` when the buffer crossed (or crosses) the air as plaintext.
+    #[must_use]
+    pub const fn is_in_clear(self) -> bool {
+        matches!(self, Self::SentInClear)
+    }
+}
+
 /// The 16-byte AES-128 key that the single-byte default PSK (`"AQ=="`, i.e.
 /// `0x01`) expands to. From the Meshtastic firmware (`Channels.h` `defaultpsk`).
 const DEFAULT_PSK: [u8; 16] = [
@@ -111,27 +155,51 @@ fn xor_fold(bytes: &[u8]) -> u8 {
 /// AES-CTR cipher for channel (group) messages, generic over a
 /// [`ChannelCipherBackend`].
 ///
-/// Encryption is in place and length-preserving; encrypt and decrypt are the
-/// same operation. A [`ChannelKey::Cleartext`] key is a **no-op passthrough** —
-/// the buffer is transmitted in the clear. This is intentional but easy to
-/// misuse: a mis-built `Cleartext` key silently sends plaintext.
+/// Encryption is in place and length-preserving, and every operation reports an
+/// [`EncryptOutcome`] so the caller can always tell whether the buffer was actually
+/// encrypted — a [`ChannelKey::Cleartext`] key is a legal configuration that leaves
+/// the payload as plaintext, and that must never be a silent outcome.
+///
+/// # Encrypt and decrypt are the same involution
+/// CTR is a keystream XOR, so [`Self::encrypt`] and [`Self::decrypt`] are literally
+/// the same operation under the same `(key, packet_id, sender)`. Two consequences,
+/// because a `&mut [u8]` carries no marker saying which state it is in:
+///
+/// * **Applying `encrypt` twice transmits plaintext.** A build → encrypt →
+///   transmit → retry path that re-encrypts before retrying puts the payload on the
+///   air in the clear, under a correct channel hash, and the returned
+///   [`EncryptOutcome::Encrypted`] would not say so — it reports what the *key* was,
+///   not what state the buffer reached. Encrypt exactly once per buffer.
+/// * **The receive-side trial-decrypt loop depends on it.** A failed candidate key
+///   can be undone by re-applying the same key, so the loop needs no scratch copy. A
+///   hardware backend whose `apply_ctr` is not an exact involution silently breaks
+///   that, and its caller then needs a second buffer.
 ///
 /// # Examples
 /// ```
 /// # #[cfg(feature = "software")] {
-/// use meshtastic_crypto::{ChannelCipher, NodeNum, PacketId, expand_psk};
+/// use meshtastic_crypto::{ChannelCipher, EncryptOutcome, NodeNum, PacketId, expand_psk};
 ///
 /// let cipher = ChannelCipher::software();
 /// let key = expand_psk(&[0x01])?;
 /// let (id, sender) = (PacketId(42), NodeNum(0x1122_3344));
 ///
 /// let mut buf = *b"hello mesh";
-/// cipher.encrypt(&key, id, sender, &mut buf)?;
+/// assert_eq!(cipher.encrypt(&key, id, sender, &mut buf)?, EncryptOutcome::Encrypted);
 /// assert_ne!(&buf, b"hello mesh");
 ///
 /// // CTR is symmetric, so decrypt is the same operation.
 /// cipher.decrypt(&key, id, sender, &mut buf)?;
 /// assert_eq!(&buf, b"hello mesh");
+///
+/// // A cleartext channel says so rather than quietly doing nothing.
+/// let clear = expand_psk(&[])?;
+/// let mut plain = *b"hello mesh";
+/// assert_eq!(
+///     cipher.encrypt(&clear, id, sender, &mut plain)?,
+///     EncryptOutcome::SentInClear,
+/// );
+/// assert_eq!(&plain, b"hello mesh");
 /// # }
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
@@ -145,8 +213,17 @@ impl<B: ChannelCipherBackend> ChannelCipher<B> {
         Self { backend }
     }
 
-    /// Encrypts `buf` in place under `key`. Length-preserving; `Cleartext` is a
-    /// no-op.
+    /// Encrypts `buf` in place under `key`. Length-preserving.
+    ///
+    /// Returns [`EncryptOutcome::Encrypted`] when a keystream was applied, or
+    /// [`EncryptOutcome::SentInClear`] when `key` is [`ChannelKey::Cleartext`] and
+    /// the buffer was left as plaintext. Inspect it before transmitting: it is the
+    /// only signal that distinguishes the two, and it is deliberately `#[must_use]`.
+    ///
+    /// Note what the outcome does *not* claim. It reports which key path ran, not
+    /// that the buffer is now ciphertext — see the involution hazard on
+    /// [`ChannelCipher`], where a second `encrypt` returns `Encrypted` while
+    /// restoring the plaintext.
     ///
     /// # Nonce reuse — caller contract
     /// AES-CTR is a keystream XOR, so reusing a `(key, packet_id, sender)` triple
@@ -161,20 +238,28 @@ impl<B: ChannelCipherBackend> ChannelCipher<B> {
         packet_id: PacketId,
         sender: NodeNum,
         buf: &mut [u8],
-    ) -> Result<(), ChannelError<B::Error>> {
+    ) -> Result<EncryptOutcome, ChannelError<B::Error>> {
         match AesKey::try_from(key) {
-            Err(_cleartext) => Ok(()),
+            Err(_cleartext) => Ok(EncryptOutcome::SentInClear),
             Ok(aes_key) => {
                 let iv = channel_iv(packet_id.0, sender.0);
                 self.backend
                     .apply_ctr(&aes_key, &iv, buf)
-                    .map_err(ChannelError::Backend)
+                    .map_err(ChannelError::Backend)?;
+                Ok(EncryptOutcome::Encrypted)
             }
         }
     }
 
     /// Decrypts `buf` in place under `key`. Identical to [`Self::encrypt`] (CTR is
-    /// symmetric).
+    /// symmetric — see the involution hazard on [`ChannelCipher`]).
+    ///
+    /// The [`EncryptOutcome`] reads the same way on this side:
+    /// [`EncryptOutcome::Encrypted`] means a keystream was applied to recover the
+    /// plaintext, [`EncryptOutcome::SentInClear`] that the channel is cleartext, so
+    /// the frame arrived unprotected and nothing was applied. A receiver needs that
+    /// second case to report the payload as *unprotected* rather than merely
+    /// unauthenticated — CTR has no tag, so this is the only way to tell.
     ///
     /// # Errors
     /// [`ChannelError::Backend`] if the cipher backend fails.
@@ -184,7 +269,7 @@ impl<B: ChannelCipherBackend> ChannelCipher<B> {
         packet_id: PacketId,
         sender: NodeNum,
         buf: &mut [u8],
-    ) -> Result<(), ChannelError<B::Error>> {
+    ) -> Result<EncryptOutcome, ChannelError<B::Error>> {
         self.encrypt(key, packet_id, sender, buf)
     }
 }

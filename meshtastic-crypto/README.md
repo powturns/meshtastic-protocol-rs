@@ -98,6 +98,30 @@ So there is no way at this layer to decide whether a channel frame is genuine:
 Only `DirectCipher` (PKC) authenticates. Treat a decrypted channel payload as
 confidential-to-PSK-holders and no more.
 
+## Cleartext channels, and the involution
+
+A `ChannelKey::Cleartext` key is legal Meshtastic configuration, and it makes both
+cipher operations a no-op. That must never be silent: by the time anything downstream
+could notice, the plaintext is already on the air. So both `encrypt` and `decrypt`
+return an `EncryptOutcome` — `Encrypted` or `SentInClear` — and the type is
+`#[must_use]`, so `cipher.encrypt(..)?;` as a bare statement is a warning. A receiver
+needs the same signal in reverse, to report a cleartext frame as *unprotected* rather
+than merely unauthenticated (see `Authenticity` in `specs/receive.allium`).
+
+The outcome reports **which key path ran, not what state the buffer reached**, and
+the difference matters because `encrypt` and `decrypt` are the same involution — CTR
+is a keystream XOR:
+
+- **Encrypting twice transmits plaintext.** A build → encrypt → transmit → retry path
+  that re-encrypts before retrying puts the payload on the air in the clear, under a
+  correct channel hash, and the returned `Encrypted` says nothing about it. Nothing at
+  this layer can detect it; encrypt exactly once per buffer.
+  `channel_encrypt_applied_twice_transmits_plaintext` in `tests/roundtrip.rs` pins the
+  behaviour so it stays a known property.
+- **The receive-side trial-decrypt loop depends on it.** A failed candidate key is
+  undone by re-applying it, so the loop needs no scratch copy of the frame. A hardware
+  backend whose `apply_ctr` is not an exact involution silently breaks that.
+
 ## Peer public keys
 
 PKC needs the *peer's* X25519 public key in both directions — to encrypt to them,
@@ -196,12 +220,12 @@ recorded here because it is the kind of error the oracle now exists to prevent.
 
 Deferred follow-ups, in rough priority order:
 
-- `ChannelKey::Cleartext` makes `ChannelCipher::encrypt` a silent no-op; the caller
-  cannot tell "encrypted" from "sent in the clear". Worth surfacing in the return
-  type.
 - `DirectCipher` re-runs X25519 + SHA-256 per packet. The firmware caches per-peer
   session keys; a `SessionKey` newtype plus `derive_session` would match it.
 - `ChannelCipher::encrypt` copies the key into a fresh `AesKey` per packet; an
   `AesKeyRef<'a>` borrow would keep key bytes off the stack.
-- No MSRV, no workspace lint/dependency inheritance, and no CI — the gates above are
-  only ever run by hand.
+- The four payload bounds in play (239 channel, 227 PKC, 233 `Data`, 256 frame) are
+  derived in three places; they want one budget module to derive from.
+
+Resolved: the cleartext no-op is no longer silent — see *Cleartext channels, and the
+involution* above.
