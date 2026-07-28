@@ -18,6 +18,16 @@ edition = "2024"
 # This is the dependencies' own *claim*; the `msrv` CI job is what proves it compiles.
 # Raise this only with that job green, and treat a raise as a breaking change.
 rust-version = "1.88"
+# `-only`, not `-or-later`: the repository ships the bare GPL-3.0 text with no "or
+# (at your option) any later version" notice in any file, and the only such wording
+# present is the GPL's own "How to Apply These Terms" appendix, which is guidance
+# rather than a grant. `-only` is the conservative reading and can be relaxed to
+# `-or-later` by changing this one string; the reverse is much messier.
+#
+# Dependencies stay permissive (MIT / Apache-2.0 / BSD-3-Clause), which is
+# GPL-compatible in this direction — a GPL work may link permissive code, not the
+# other way round. That is why the vetting rule in CLAUDE.md still says "permissive".
+license = "GPL-3.0-only"
 repository = "https://github.com/powturns/meshtastic-protocol-rs"
 keywords = ["meshtastic", "lora", "mesh", "embedded", "no-std"]
 categories = ["embedded", "no-std", "network-programming"]

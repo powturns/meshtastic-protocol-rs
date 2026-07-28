@@ -279,7 +279,11 @@ turned out to mandate an allocator):
   crate's `Cargo.toml`/source, not just its blurb.
 - **Actively maintained**, with real adoption (downloads, reverse-deps) and a
   responsive issue tracker.
-- **Permissively licensed** (MIT / Apache-2.0), consistent with our licensing.
+- **Permissively licensed** (MIT / Apache-2.0 / BSD-3-Clause). These crates ship
+  under **GPL-3.0-only**, and that direction is what matters: a GPL work may link
+  permissive code, not the reverse. So a copyleft dependency (GPL/AGPL/LGPL) needs a
+  deliberate decision, not a default yes, and anything more restrictive than GPL-3.0
+  cannot be linked at all.
 - **Lean, quality dependency tree** — avoid pulling a large transitive graph
   (and duplicate versions) into a firmware binary. Prefer crates that are
   themselves `no_std`/no-alloc friendly.

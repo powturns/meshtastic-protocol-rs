@@ -2,14 +2,7 @@
 name = "meshtastic-crypto"
 description = "Meshtastic packet cryptography (AES-CTR channels, X25519 + AES-256-CCM direct messages)"
 readme = "README.md"
-# FIXME(license): this says MIT OR Apache-2.0 while the repository LICENSE is
-# GPL-3.0. One of the two is wrong and it is not a metadata detail — publishing
-# under a licence the repository does not grant is a misstatement, and GPL vs
-# permissive is the difference between a crate a closed firmware can link and one
-# it cannot. Left contradictory-but-visible rather than silently normalised to
-# whichever is convenient. Resolve before the first `cargo publish`, then move this
-# to `[workspace.package]` as `license.workspace = true`.
-license = "MIT OR Apache-2.0"
+license.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

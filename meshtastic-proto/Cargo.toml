@@ -2,6 +2,7 @@
 name = "meshtastic-proto"
 description = "Meshtastic protobuf types for no_std, no-alloc targets"
 readme = "README.md"
+license.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
