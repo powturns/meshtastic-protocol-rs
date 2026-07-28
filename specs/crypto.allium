@@ -209,10 +209,12 @@ contract DirectMessageCipher {
         -- 2. **13 bytes, not 16.** CCM with a 2-byte length field takes a 15 - 2 = 13
         --    byte nonce, so the last three bytes of the block are never used.
         --
-        -- Verified against the implementation in meshtastic-crypto (`pkc_nonce`, unit
-        -- tested in isolation). Cross-checking it against a firmware capture is still
-        -- outstanding, and it is the highest-value thing in this file to confirm:
-        -- everything else has an obvious right answer, and this does not.
+        -- CONFIRMED against the firmware itself. The parity oracle calls the real
+        -- `CryptoEngine::initNonce` through a subclass probe and dumps the resulting
+        -- 16-byte block; `tests/oracle_parity.rs` asserts the extra-nonce sits at
+        -- bytes 4..8 and not 12..16. That closes what was the highest-value open
+        -- question in this file — everything else here has an obvious right answer,
+        -- and this did not.
 
     @invariant PkcNonceUniqueness
         -- The `(packet_id, extra_nonce)` pair must never repeat for a given peer

@@ -280,6 +280,15 @@ Rules for extending it:
   *environment*. Anything that could influence an emitted value must either be real or
   abort — `glue.cpp`'s RNG calls `abort()` rather than returning fake bytes.
 
+**Behaviour the oracle cannot dump** — routing, dedup, backoff, channel resolution: rules
+of layers we have not built, with no value to compare — is recorded in
+[`docs/firmware-behaviour.md`](docs/firmware-behaviour.md), pinned to a firmware commit
+with `file:line` citations. Same discipline, weaker evidence: cite the source, quote the
+code, and re-read it rather than trusting the note. That pass corrected two claims that had
+survived on a single reading, including `relay_node = own & 0xFF` — the firmware maps a zero
+low byte to `0xFF`, because `0` means "no relay". Anything in that file that later becomes a
+byte layout should graduate into the oracle rather than stay prose.
+
 ## Protocol testing
 
 On top of the `test-*` rules: for a protocol library, favor **round-trip**

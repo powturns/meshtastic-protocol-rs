@@ -301,9 +301,13 @@ rule ClassifyInboundFrame {
         --
         -- The firmware's own predicate additionally rejects an unlicensed
         -- TEXT_MESSAGE_APP addressed directly to us (its legacy-DM rejection, which
-        -- forces text DMs through PKC). That rule is recorded here as pending
-        -- confirmation against a pinned firmware commit rather than modelled above,
-        -- because it was read from a moving branch — see the interop task.
+        -- forces text DMs through PKC). CONFIRMED against firmware 5cf3463 at
+        -- Router.cpp:653-657 — see docs/firmware-behaviour.md claim 6. It is a
+        -- `return`, not a `continue`: rejecting a legacy DM aborts the whole channel
+        -- loop, so a later hash-colliding channel never gets a turn. Deliberately
+        -- still not modelled above: this library has no notion of "licensed" (ham)
+        -- operation, and the rule is a policy layered on the predicate rather than
+        -- part of what makes bytes plausible.
         --
         -- The sender's public key comes from `local.peer_key(header.from)`, the
         -- application-supplied port — it is NOT on the wire, and this library never
