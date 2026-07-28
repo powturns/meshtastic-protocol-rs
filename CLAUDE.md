@@ -41,15 +41,43 @@ each do one thing and compose a-la-carte.
    crate does I/O, via `embedded-hal` / `embedded-io` traits (à la lora-phy's
    `RadioKind` / `InterfaceVariant`). It may reuse lora-rs for the radio itself.
 
-**Proposed layering**
+**Layering**
 
 | Layer | Crate | Posture |
 |---|---|---|
 | Protobuf types + codec | `meshtastic-proto` | sans-io |
-| Wire framing + crypto (raw header, AES-CTR / PKC) | `meshtastic-wire` | sans-io |
-| Mesh router (managed flooding, dedup cache, next-hop, backoff) | `meshtastic-mesh` | sans-io state machine |
-| App modules (PortNum dispatch: text, position, nodeinfo, telemetry) | `meshtastic-modules` | sans-io |
+| Packet cryptography (AES-CTR channel, X25519 + AES-256-CCM PKC) | `meshtastic-crypto` | sans-io |
+| Wire framing (16-byte header codec, flags, channel hash) | `meshtastic-wire` | sans-io |
+| **Endpoint state machine** (send/receive for packets that terminate here) | `meshtastic-node` | sans-io state machine |
+| Mesh relaying (managed flooding, relayer history, next-hop, rebroadcast) | `meshtastic-mesh` | sans-io state machine |
 | Device / transport (radio, PhoneAPI over serial/BLE) | `meshtastic-device` | driver via traits, async optional |
+
+**`meshtastic-node` vs `meshtastic-mesh` (decided 2026-07-27).** These are layers, not
+alternatives: **mesh depends on node.** Node is the *endpoint* — packets that terminate
+here. It owns the state nothing else does: `LocalNode`, the channel table (8 slots), the
+channel-hash resolution and trial-decrypt loop, the application-supplied `PeerKey` port,
+a small delivery-dedup cache, and the send/receive state machines in `specs/send.allium`
+and `specs/receive.allium`. Mesh is *relaying* — other people's packets — and is out of
+MVP scope. Upstream splits the same way (`Router` holds `perhapsEncode`/`perhapsDecode`;
+`FloodingRouter : Router` adds dedup-filtering and rebroadcast).
+
+Two consequences that are easy to get wrong:
+
+- **Dedup lives in both, as different structures.** A leaf needs it — managed flooding
+  means it hears one broadcast from N relays, and without `(from, id)` suppression the
+  application gets N copies. But node's record is `(from, id, rx_time)` ≈ 12 B × ~32
+  ≈ 384 B, while the firmware's `PacketRecord` is 20 B × 240 ≈ 4.8 KB because it also
+  carries `next_hop` and `relayed_by[3]` — relay bookkeeping a leaf never reads. Same
+  predicate, different payload, 12× the RAM. Do not make the leaf pay for the router's.
+- **Split crates on state ownership, not subject matter.** Stateless tables move later
+  at near-zero cost; state-ownership boundaries do not. So `meshtastic-radio`
+  (preset→(SF,BW,CR), slot time, airtime, channel utilisation) is **deferred**: node
+  takes slot timing and contention-window parameters as *injected inputs* and holds no
+  modem-preset tables. Extract that crate when a caller actually needs the tables.
+
+`meshtastic-modules` is **deleted from the plan** — PortNum dispatch must never become a
+union enum over payload types (`TAKPacketV2` alone is 5,856 bytes, and held across an
+embassy `.await` that is permanent task-arena RAM).
 
 **Sans-io discipline (consequences of rule 4)**
 
