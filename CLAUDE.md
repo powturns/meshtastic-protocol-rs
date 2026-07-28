@@ -248,6 +248,38 @@ not to what generates it.
 Prefer the standard library (`core`/`alloc`) first, then a vetted crate, and
 only then a custom implementation — kept minimal, isolated, and well-tested.
 
+## The parity oracle — verify against upstream, don't infer
+
+`oracle/` executes the **real Meshtastic firmware code** on the host and dumps
+reference values; `meshtastic-crypto/tests/oracle_parity.rs` reproduces each case
+through our API and asserts byte equality. The fixture is committed with the firmware
+and `meshtastic/Crypto` commit hashes in its header, so `cargo test` needs no C++
+toolchain. Regenerate with `MESHTASTIC_FIRMWARE=... oracle/run.sh`.
+
+**Prefer this over reading the source, and never prefer a summary to either.** Two
+concrete lessons already paid for:
+
+- The `expand_psk` "deviation from the firmware" documented in this repo for months was
+  **fabricated** — `Channels::getKey` zero-fills and rounds the length up exactly as we
+  do. It came from a second-hand summary that nobody checked against `Channels.cpp`.
+- The facts the oracle pins hardest (PKC nonce at byte 4; `Ctr32BE` counter) are ones
+  where a wrong implementation is *self-consistent*: two nodes running the bug would
+  interoperate with each other and with no real hardware. Round-trip tests are blind to
+  that class of error by construction, which is why parity fixtures are not optional
+  once a layout is involved.
+
+Rules for extending it:
+
+- Emit values by **calling firmware functions**, never by reimplementing their logic in
+  the harness. A value the harness computed could agree with our port and disagree with
+  the firmware — the exact failure the oracle exists to catch. Reach protected members
+  with a subclass, not a copy.
+- Read upstream constants **out of upstream** (`run.sh` extracts the pinned Crypto
+  commit from `variants/*/*.ini`), for the same reason.
+- Scaffolding in `oracle/stubs` and `oracle/glue.cpp` may only stand in for the
+  *environment*. Anything that could influence an emitted value must either be real or
+  abort — `glue.cpp`'s RNG calls `abort()` rather than returning fake bytes.
+
 ## Protocol testing
 
 On top of the `test-*` rules: for a protocol library, favor **round-trip**

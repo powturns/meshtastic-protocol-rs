@@ -22,13 +22,17 @@ const DEFAULT_PSK: [u8; 16] = [
 /// - 2–16 bytes → AES-128, zero-padded to 16;
 /// - 17–32 bytes → AES-256, zero-padded to 32.
 ///
-/// # Deviation from the firmware
-/// For an out-of-spec PSK length (2–15 or 17–31 bytes) the firmware's `getKey`
-/// keeps `k.length = psk.size` and hands that to AES verbatim, which is not a
-/// valid AES key size; this function zero-pads up to the next real size instead.
-/// Meshtastic PSKs are 16 or 32 bytes in practice, so the two agree on every
-/// in-spec input. [`channel_hash`] is unaffected either way, because the padding
-/// is zeros and XOR with zero is the identity.
+/// # Firmware agreement
+/// This matches the firmware's `Channels::getKey` on every input, including the
+/// out-of-spec lengths. That function zero-fills its key buffer up front
+/// (`memset(k.bytes, 0, ...)`, commented "in case the user provided a short key")
+/// and then rounds the length up: `< 16` becomes 16, and `< 32 && != 16` becomes 32
+/// — the same 2–16 → 16 and 17–32 → 32 mapping used here.
+///
+/// An earlier version of this doc asserted a *deviation*, claiming the firmware kept
+/// `k.length = psk.size`. That was wrong. It is noted here because the mistake is
+/// instructive: it came from a second-hand summary rather than the source. See
+/// `oracle/` for the harness that now executes firmware code directly instead.
 ///
 /// # Errors
 /// [`KeyError::InvalidPskLength`] if `psk` is longer than 32 bytes.

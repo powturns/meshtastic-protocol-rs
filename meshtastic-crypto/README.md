@@ -187,11 +187,12 @@ The `ccm` dependency is temporarily pinned to `=0.6.0-rc.3` — the only release
 aligned with the stable `cipher 0.5` / `aead 0.6` generation. Bump to `ccm =
 "0.6"` once it stabilizes.
 
-Known deviation from the firmware: for an out-of-spec PSK length (2–15 or 17–31
-bytes) `expand_psk` zero-pads up to AES-128 / AES-256, whereas the firmware's
-`getKey` keeps `k.length = psk.size` and hands that to AES verbatim. Real PSKs are
-16 or 32 bytes, so the two agree on every in-spec input, and `channel_hash` is
-unaffected because the padding is zeros.
+No known deviation from the firmware. An earlier version of this README claimed one
+— that `expand_psk` zero-pads out-of-spec PSK lengths while the firmware's `getKey`
+kept `k.length = psk.size` — and that was simply wrong. `getKey` zero-fills its
+buffer up front and rounds the length up (`< 16` → 16, `< 32 && != 16` → 32), which
+is exactly what `expand_psk` does. The claim came from a second-hand summary; it is
+recorded here because it is the kind of error the oracle now exists to prevent.
 
 Deferred follow-ups, in rough priority order:
 
