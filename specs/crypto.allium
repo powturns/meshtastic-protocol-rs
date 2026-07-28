@@ -6,13 +6,39 @@
 --   * Channel (symmetric) encryption: AES-CTR keyed by the channel PSK.
 --   * Direct-message (PKC) encryption: X25519 ECDH + SHA-256 + AES-256-CCM.
 --
--- The byte-exact layouts (CTR nonce construction, PSK expansion, channel-hash
--- folding) are implementation obligations expressed as contract invariants, since
--- they constrain a codec's behaviour rather than any stored entity state. The
--- numeric bounds that ARE properties of entity state (key lengths, channel-hash
--- range) are expressed as expression-bearing invariants.
+-- The byte-exact layouts (CTR nonce construction, PKC nonce construction, PSK
+-- expansion, channel-hash folding) are implementation obligations expressed as
+-- contract invariants, since they constrain a codec's behaviour rather than any
+-- stored entity state. The numeric bounds that ARE properties of entity state (key
+-- lengths, channel-hash range) are expressed as expression-bearing invariants.
+--
+-- If you are reimplementing from this file, PkcNonceLayout is the invariant to read
+-- twice. Every other layout here has an obvious candidate answer that happens to be
+-- right; that one does not — the extra-nonce lands at byte 4, over the high half of a
+-- packet id that was widened to 64 bits, and the resulting block is truncated to 13
+-- bytes. Getting it wrong yields a node that talks to itself perfectly and to real
+-- Meshtastic hardware not at all.
 
 use "./domain.allium" as mesh
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- What a channel encrypt actually did.
+--
+-- Exists because "it returned successfully" is not enough information on this path: a
+-- zero-length channel key makes encryption a silent no-op, and a caller that cannot
+-- distinguish that from real encryption cannot tell an encrypted frame from one about
+-- to go out in the clear. The distinction must be in the return value, because by the
+-- time anything else could notice, the plaintext is already on the air.
+enum EncryptOutcome {
+    -- The payload was encrypted under a real AES key.
+    encrypted
+    -- The channel key was zero-length, so the payload was left as plaintext. Not an
+    -- error — cleartext channels are legal — but the caller MUST be able to see it.
+    sent_in_clear
+}
 
 ------------------------------------------------------------
 -- Contracts
@@ -21,9 +47,19 @@ use "./domain.allium" as mesh
 -- The symmetric channel cipher. A zero-length key means the payload is
 -- transmitted cleartext (the encrypt/decrypt operations are identity). A 16-byte
 -- key selects AES-128; a 32-byte key selects AES-256.
+-- Signature note: these are written as value-returning for readability, but the
+-- operations are **in place** over a caller-owned buffer, and the return carries an
+-- *outcome*, not the bytes. That distinction is not cosmetic — a bare
+-- `-> ByteArray` cannot express any of the three real hazards on this path:
+--   * that a Cleartext key makes `encrypt` a no-op (Confidentiality, EncryptOutcome);
+--   * that `encrypt` and `decrypt` are the same involution, so applying it twice
+--     restores the plaintext (Involution);
+--   * that a caller-supplied buffer can be too small.
+-- An implementation that returns a fresh array and swallows those is conforming to
+-- the letter of the old signature and wrong in practice.
 contract ChannelCipher {
-    encrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, plaintext: ByteArray) -> ByteArray
-    decrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, ciphertext: ByteArray) -> ByteArray
+    encrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, buffer: ByteArray) -> EncryptOutcome
+    decrypt: (key: mesh/ChannelKey, packet_id: Integer, sender: mesh/NodeAddress, buffer: ByteArray) -> EncryptOutcome
 
     @invariant AesVariantSelection
         -- A 16-byte key selects AES-128; a 32-byte key selects AES-256. A
@@ -51,6 +87,27 @@ contract ChannelCipher {
         -- For a non-cleartext key the output must differ from the input. Stated
         -- explicitly because Roundtrip alone cannot distinguish a working cipher
         -- from a no-op, and a silent no-op means plaintext on the air.
+
+    @invariant EncryptOutcomeReported
+        -- `encrypt` reports `sent_in_clear` exactly when the key is cleartext, and
+        -- `encrypted` otherwise. The caller must never have to infer which happened.
+
+    @invariant Involution
+        -- `encrypt` and `decrypt` are the SAME operation: CTR is a keystream XOR, so
+        -- applying it twice under the same (key, packet_id, sender) restores the
+        -- original bytes.
+        --
+        -- Two consequences worth stating, because a buffer carries no marker saying
+        -- which state it is in:
+        --   * Applying `encrypt` twice to one buffer transmits PLAINTEXT. A
+        --     build → encrypt → transmit → retry path that re-encrypts before
+        --     retrying puts the payload on the air in the clear, under a correct
+        --     channel hash, and nothing in the operation's result would say so.
+        --   * The receive-side trial-decrypt loop relies on this to recover: a failed
+        --     candidate can be undone by re-applying the same key. An implementation
+        --     whose `decrypt` is not an exact involution silently breaks that loop, so
+        --     a hardware backend must preserve the property or the caller needs a
+        --     second buffer.
 
     @invariant Unauthenticated
         -- **AES-CTR provides confidentiality only. It provides no integrity and no
@@ -98,9 +155,17 @@ contract ChannelKeyDerivation {
 }
 
 -- The direct-message public-key cipher (PKC).
+--
+-- Signature note, as for ChannelCipher: these operate **in place** over a
+-- caller-owned buffer and return the number of bytes written, not a fresh array.
+-- `encrypt` needs `buffer` to have at least `plaintext_length + 12` capacity for the
+-- overhead, and `decrypt` reads the extra-nonce back out of the buffer's tail rather
+-- than taking it as an argument. Both can fail on a buffer too small, which a
+-- value-returning signature cannot express — and unlike the channel path, `decrypt`
+-- can also fail *authentically*, which is the whole point of the scheme.
 contract DirectMessageCipher {
-    encrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, extra_nonce: Integer, plaintext: ByteArray) -> ByteArray
-    decrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, ciphertext: ByteArray) -> ByteArray
+    encrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, extra_nonce: Integer, buffer: ByteArray, plaintext_length: Integer) -> Integer
+    decrypt: (our_private: mesh/KeyPair, their_public: mesh/KeyPair, packet_id: Integer, sender: mesh/NodeAddress, buffer: ByteArray, ciphertext_length: Integer) -> Integer
 
     @invariant SharedSecret
         -- The shared secret is X25519 ECDH between the sender's private key and
@@ -108,9 +173,59 @@ contract DirectMessageCipher {
         -- key.
 
     @invariant CcmTagAndExtraNonce
-        -- AES-256-CCM produces an 8-byte auth tag; a 4-byte random extra-nonce is
-        -- appended after the tag. Total PKC overhead is 12 bytes over the
-        -- plaintext.
+        -- AES-256-CCM produces an 8-byte auth tag; the 4-byte random extra-nonce is
+        -- appended after the tag, little-endian. Total PKC overhead is 12 bytes over
+        -- the plaintext, laid out as `ciphertext || tag(8) || extra_nonce(4)`.
+        --
+        -- Do not read the extra-nonce as *merely* 12 bytes of framing overhead. It is
+        -- also nonce material — see PkcNonceLayout — so it is transmitted in the
+        -- clear precisely because the receiver needs it to rebuild the nonce before it
+        -- can decrypt anything. Its freshness is a security requirement, not a
+        -- formatting detail.
+
+    @invariant PkcNonceLayout
+        -- The AES-CCM nonce is built from the same 16-byte block as the channel IV,
+        -- with the extra-nonce written over **bytes 4..8**, then truncated to **13
+        -- bytes** for CCM:
+        --
+        --     bytes  0..4   packet_id, little-endian u32
+        --     bytes  4..8   extra_nonce, little-endian u32   <-- overwrites
+        --     bytes  8..12  sender NodeNum, little-endian u32
+        --     byte  12      0
+        --     (bytes 13..16 of the block are discarded)
+        --
+        -- Two things here are easy to get wrong and have no precedent to fall back on:
+        --
+        -- 1. **Offset 4, not 12.** The block starts as the channel IV, where the
+        --    packet id occupies bytes 0..8 as a *widened u64* — so bytes 4..8 are the
+        --    always-zero high half. The extra-nonce overwrites exactly that half. The
+        --    firmware achieves this by adding `sizeof(uint32_t)` to the nonce pointer,
+        --    which reads like "just past the packet id" but is not: the packet id was
+        --    widened to 8 bytes. Writing the extra-nonce at offset 12 instead — the
+        --    apparently natural "after the sender" position — produces a nonce that
+        --    decrypts nothing and is wrong in a way no round-trip test would catch,
+        --    because both ends would agree.
+        --
+        -- 2. **13 bytes, not 16.** CCM with a 2-byte length field takes a 15 - 2 = 13
+        --    byte nonce, so the last three bytes of the block are never used.
+        --
+        -- Verified against the implementation in meshtastic-crypto (`pkc_nonce`, unit
+        -- tested in isolation). Cross-checking it against a firmware capture is still
+        -- outstanding, and it is the highest-value thing in this file to confirm:
+        -- everything else has an obvious right answer, and this does not.
+
+    @invariant PkcNonceUniqueness
+        -- The `(packet_id, extra_nonce)` pair must never repeat for a given peer
+        -- pair. Nothing in this contract can enforce that — the values are inputs —
+        -- but the consequence of violating it is total, so it is recorded as an
+        -- obligation on whoever supplies them.
+        --
+        -- The PKC key is derived from *static* X25519 keys, so it is constant for the
+        -- lifetime of both devices. There is no session salt and no ephemeral. A
+        -- repeated nonce under that constant key therefore leaks the XOR of two
+        -- plaintexts and destroys the integrity guarantee, silently, with no
+        -- observable symptom on either end. `extra_nonce` must be a fresh CSPRNG draw
+        -- per message and `packet_id` must not restart after a reboot.
 
     @invariant PkcFraming
         -- A PKC packet is sent with channel-hash 0. That is the *only* marking the
