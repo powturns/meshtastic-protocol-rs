@@ -94,23 +94,27 @@ const DEFAULT_PSK: [u8; 16] = [
 /// # Ok::<(), meshtastic_crypto::KeyError>(())
 /// ```
 pub fn expand_psk(psk: &[u8]) -> Result<ChannelKey, KeyError> {
-    match psk.len() {
-        0 => Ok(ChannelKey::Cleartext),
-        1 => match psk[0] {
-            0 => Ok(ChannelKey::Cleartext),
-            index => {
-                let mut key = DEFAULT_PSK;
-                // index 1 leaves the default key unchanged; N adds (N-1).
-                key[15] = key[15].wrapping_add(index - 1);
-                Ok(ChannelKey::Aes128(key))
-            }
-        },
-        2..=16 => {
+    // Matched on the slice rather than on `psk.len()`, so the single-byte index is
+    // bound by the pattern instead of read back out with `psk[0]` — no index
+    // expression, hence no panicking path for the compiler to have to prove away.
+    // The two length arms below are ordered after the `[]` and `[_]` arms, so
+    // `<= 16` means 2..=16 and `<= 32` means 17..=32.
+    match psk {
+        [] | [0] => Ok(ChannelKey::Cleartext),
+        // A lone `N >= 1` selects the default key with `N - 1` added to its last
+        // byte; `N == 1` leaves it unchanged. The `[0]` arm above already took
+        // zero, so the subtraction cannot underflow.
+        &[index] => {
+            let mut key = DEFAULT_PSK;
+            key[15] = key[15].wrapping_add(index - 1);
+            Ok(ChannelKey::Aes128(key))
+        }
+        _ if psk.len() <= 16 => {
             let mut key = [0u8; 16];
             key[..psk.len()].copy_from_slice(psk);
             Ok(ChannelKey::Aes128(key))
         }
-        17..=32 => {
+        _ if psk.len() <= 32 => {
             let mut key = [0u8; 32];
             key[..psk.len()].copy_from_slice(psk);
             Ok(ChannelKey::Aes256(key))
