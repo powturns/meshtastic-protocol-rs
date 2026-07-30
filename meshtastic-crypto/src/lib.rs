@@ -18,14 +18,21 @@
 //! The default build is `no_std` + no-alloc and pulls in **no** cryptography
 //! crates: it contains only the trait definitions and value types. Enable the
 //! `software` feature for a ready-made [`SoftwareCrypto`] backend built on vetted
-//! RustCrypto crates.
+//! RustCrypto crates, covering both paths. The narrower `pkc` feature exports the
+//! same type with only its X25519 and SHA-256 halves implemented, for a node that
+//! supplies its own AES.
 //!
 //! `Debug`, `Display` and `core::error::Error` on the error types all follow the
 //! additive `debug` feature (implied by `std`), so the default firmware build
 //! carries none of them — on target, diagnostics go through `defmt` instead.
 #![no_std]
 #![deny(unsafe_code)]
-#![warn(missing_docs)]
+// NOTE: no `#![warn(missing_docs)]` here. `[workspace.lints.rust]` sets it to `deny`,
+// and a crate-root attribute *overrides* the level Cargo passes on the command line —
+// so re-stating it as `warn` silently downgraded the workspace policy for this
+// library target, leaving a plain `cargo build` merely warning about an undocumented
+// public item. Only the clippy gate (`-D warnings`) still caught it. Say nothing here
+// and the workspace `deny` applies as intended.
 // CLAUDE.md *Panics*, mechanised. A panic on a microcontroller is a device reset, so
 // these are denied rather than discouraged. Deliberately here at the crate root and
 // not in `[workspace.lints]`: Cargo applies workspace lints to every target in the
