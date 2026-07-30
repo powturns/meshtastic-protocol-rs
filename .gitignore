@@ -21,3 +21,26 @@ target
 #.idea/
 Cargo.lock
 .idea/
+
+# Agent/sandbox session artifacts. Tooling launched with a crate directory as its
+# working directory drops zero-byte stubs and mounts of the developer's own dotfiles
+# there (owned by `nobody`, nothing to do with the project). Ignored at any depth.
+.bashrc
+.bash_profile
+.zshrc
+.zprofile
+.profile
+.gitconfig
+.ripgreprc
+.mcp.json
+# The `.idea/` rule above only matches the directory; the artifact is a zero-byte
+# file of the same name.
+.idea
+.vscode
+# These two names the repository genuinely uses at its root — `.gitmodules` is
+# tracked, and a project-scoped `.claude/` may want to be. Ignore the stray copies
+# that land in subdirectories without shadowing the real ones.
+.claude/
+!/.claude/
+.gitmodules
+!/.gitmodules
