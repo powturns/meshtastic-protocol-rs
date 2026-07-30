@@ -4,8 +4,9 @@
 //! `KeyInit`/`KeyIvInit` constructors are used rather than their fallible
 //! `*_from_slice` counterparts, and tag mismatch is reported through
 //! [`AeadError::AuthFailed`] rather than a backend error. Every `type Error` is
-//! therefore [`Infallible`] except [`AeadBackend::ccm_encrypt`], whose one real
-//! (protocol-unreachable) failure is [`PayloadTooLong`].
+//! therefore [`Infallible`] except on the two AES-CCM operations, whose one real
+//! (protocol-unreachable) failure is [`PayloadTooLong`] — see [`check_ccm_len`] for
+//! why both of them test the length instead of inferring it from a failure.
 
 use core::convert::Infallible;
 
@@ -61,6 +62,27 @@ impl ChannelCipherBackend for SoftwareCrypto {
 #[cfg(feature = "software")]
 type Aes256Ccm = ccm::Ccm<aes::Aes256, aead::consts::U8, aead::consts::U13>;
 
+/// CCM derives its length field from the nonce size: a 13-byte nonce leaves 2
+/// bytes, capping the message at 65535. A LoRa frame is at most 255 bytes, so this
+/// is unreachable in protocol use.
+#[cfg(feature = "software")]
+const CCM_MAX_PAYLOAD: usize = 65_535;
+
+/// Checked explicitly, rather than inferred from a failure, because `aead::Error`
+/// is opaque. On the encrypt side the length is the only thing that can go wrong,
+/// so inferring it is sound — but on the decrypt side an inferred verdict would
+/// report a tag mismatch for an over-long buffer, i.e. claim a forgery that never
+/// happened. Testing the one thing we can test keeps `AuthFailed` meaning what
+/// [`AeadBackend::ccm_decrypt`] documents it to mean.
+#[cfg(feature = "software")]
+const fn check_ccm_len(len: usize) -> Result<(), PayloadTooLong> {
+    if len > CCM_MAX_PAYLOAD {
+        Err(PayloadTooLong)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(feature = "software")]
 impl AeadBackend for SoftwareCrypto {
     type Error = PayloadTooLong;
@@ -74,10 +96,15 @@ impl AeadBackend for SoftwareCrypto {
     ) -> Result<(), Self::Error> {
         use aead::{AeadInOut, KeyInit, inout::InOutBuf};
 
+        check_ccm_len(buf.len())?;
+
         let cipher = Aes256Ccm::new(key.into());
         // `aead::Error` is opaque, but for a fixed key/nonce size the only way
-        // encryption can fail is an over-long payload. Surface that rather than
-        // leaving `tag` zeroed, which would look like a valid frame.
+        // encryption can fail is an over-long payload — already rejected above, so
+        // this arm is a catch-all rather than the primary report. Either way it
+        // surfaces an error rather than leaving `tag` zeroed, which would look like
+        // a valid frame. `PayloadTooLong` is also the only inhabitant of this
+        // backend's `Error`, so there is nothing else it could return.
         let produced = cipher
             .encrypt_inout_detached(nonce.into(), &[], InOutBuf::from(&mut *buf))
             .map_err(|_| PayloadTooLong)?;
@@ -94,7 +121,13 @@ impl AeadBackend for SoftwareCrypto {
     ) -> Result<(), AeadError<PayloadTooLong>> {
         use aead::{AeadInOut, KeyInit, inout::InOutBuf};
 
+        check_ccm_len(buf.len()).map_err(AeadError::Backend)?;
+
         let cipher = Aes256Ccm::new(key.into());
+        // With the length ruled out above, a tag mismatch is the only remaining
+        // documented failure for a fixed key/nonce size — so collapsing the opaque
+        // error to `AuthFailed` now says something true. It is also the fail-closed
+        // direction: an unrecognised fault is treated as unauthenticated.
         cipher
             .decrypt_inout_detached(nonce.into(), &[], InOutBuf::from(&mut *buf), tag.into())
             .map_err(|_| AeadError::AuthFailed)
