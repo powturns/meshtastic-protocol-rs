@@ -69,7 +69,7 @@ fn block_ctr_matches_software_backend_at_every_length() {
                 .unwrap();
 
             let mut via_blocks = PLAINTEXT;
-            BlockCtr(SoftwareCrypto::new())
+            BlockCtr::new(SoftwareCrypto::new())
                 .apply_ctr(key, &IV, &mut via_blocks[..len])
                 .unwrap();
 
@@ -102,7 +102,7 @@ fn block_ctr_wraps_the_low_32_bits_only() {
         .unwrap();
 
     let mut via_blocks = PLAINTEXT;
-    BlockCtr(SoftwareCrypto::new())
+    BlockCtr::new(SoftwareCrypto::new())
         .apply_ctr(&key, &iv, &mut via_blocks)
         .unwrap();
 
@@ -117,7 +117,7 @@ fn assert_ctr_matches(key: &AesKey, expected: &[u8; 64]) {
 
     // BlockCtr adapter over the software AES block cipher.
     let mut buf = PLAINTEXT;
-    BlockCtr(SoftwareCrypto::new())
+    BlockCtr::new(SoftwareCrypto::new())
         .apply_ctr(key, &IV, &mut buf)
         .unwrap();
     assert_eq!(&buf, expected, "BlockCtr CTR mismatch");

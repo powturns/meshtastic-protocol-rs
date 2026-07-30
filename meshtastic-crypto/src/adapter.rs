@@ -14,7 +14,45 @@ use crate::traits::{BlockCipherEnc, ChannelCipherBackend};
 
 /// Adapts a single-block AES [`BlockCipherEnc`] into a [`ChannelCipherBackend`]
 /// by running AES-CTR (`Ctr32BE` layout) over it.
-pub struct BlockCtr<B>(pub B);
+///
+/// # Examples
+/// ```
+/// # #[cfg(feature = "software")] {
+/// use meshtastic_crypto::{BlockCtr, ChannelCipher, SoftwareCrypto};
+///
+/// // Stand in a single-block AES implementation for the full CTR backend.
+/// let cipher = ChannelCipher::new(BlockCtr::new(SoftwareCrypto::new()));
+/// # let _ = cipher;
+/// # }
+/// ```
+pub struct BlockCtr<B> {
+    block: B,
+}
+
+/// Hand-written rather than derived, and with no `B: Debug` bound — see the note on
+/// [`crate::ChannelCipher`]'s impl. This adapter exists for AES peripherals
+/// specifically, so its `B` is the case least likely to be `Debug`.
+#[cfg(any(feature = "debug", test))]
+impl<B> core::fmt::Debug for BlockCtr<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BlockCtr").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl<B> defmt::Format for BlockCtr<B> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "BlockCtr(..)");
+    }
+}
+
+impl<B> BlockCtr<B> {
+    /// Wraps a single-block AES implementation.
+    #[must_use]
+    pub const fn new(block: B) -> Self {
+        Self { block }
+    }
+}
 
 impl<B: BlockCipherEnc> ChannelCipherBackend for BlockCtr<B> {
     type Error = B::Error;
@@ -23,7 +61,7 @@ impl<B: BlockCipherEnc> ChannelCipherBackend for BlockCtr<B> {
         let mut counter = *iv;
         for chunk in buf.chunks_mut(16) {
             let mut keystream = counter;
-            self.0.encrypt_block(key, &mut keystream)?;
+            self.block.encrypt_block(key, &mut keystream)?;
             for (b, k) in chunk.iter_mut().zip(keystream.iter()) {
                 *b ^= *k;
             }

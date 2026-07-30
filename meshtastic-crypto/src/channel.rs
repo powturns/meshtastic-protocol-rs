@@ -207,8 +207,26 @@ pub struct ChannelCipher<B: ChannelCipherBackend> {
     backend: B,
 }
 
+/// Hand-written rather than derived, and with no `B: Debug` bound. A hardware
+/// backend usually owns a peripheral handle that cannot implement `Debug`, and a
+/// derived bound would spread that restriction to every struct holding a cipher.
+#[cfg(any(feature = "debug", test))]
+impl<B: ChannelCipherBackend> core::fmt::Debug for ChannelCipher<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChannelCipher").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl<B: ChannelCipherBackend> defmt::Format for ChannelCipher<B> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "ChannelCipher(..)");
+    }
+}
+
 impl<B: ChannelCipherBackend> ChannelCipher<B> {
     /// Wraps a channel-cipher backend.
+    #[must_use]
     pub const fn new(backend: B) -> Self {
         Self { backend }
     }

@@ -74,11 +74,28 @@ pub struct DirectCipher<C: PkcCrypto> {
     crypto: C,
 }
 
+/// Hand-written rather than derived, and with no `C: Debug` bound — see the note on
+/// [`crate::ChannelCipher`]'s impl for why the bound is not wanted here.
+#[cfg(any(feature = "debug", test))]
+impl<C: PkcCrypto> core::fmt::Debug for DirectCipher<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DirectCipher").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl<C: PkcCrypto> defmt::Format for DirectCipher<C> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "DirectCipher(..)");
+    }
+}
+
 impl<C: PkcCrypto> DirectCipher<C> {
     /// Wraps a PKC backend.
     ///
     /// To mix hardware and software per operation, build the backend with
     /// [`ComposedPkc`](crate::ComposedPkc) first.
+    #[must_use]
     pub const fn new(crypto: C) -> Self {
         Self { crypto }
     }
@@ -101,9 +118,12 @@ impl<C: PkcCrypto> DirectCipher<C> {
     ///   (checked before any mutation);
     /// - [`DirectError::WeakPublicKey`] if the peer key is low-order;
     /// - [`DirectError::Backend`] on a backend fault.
-    // Each parameter is a distinct, security-relevant input to the operation;
-    // bundling them into a struct would obscure the contract rather than clarify it.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each parameter is a distinct, security-relevant input to the \
+                  operation; bundling them into a struct would obscure the \
+                  contract rather than clarify it"
+    )]
     pub fn encrypt(
         &self,
         our_private: &PrivateKey,

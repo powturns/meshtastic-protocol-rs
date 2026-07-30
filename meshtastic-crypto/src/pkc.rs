@@ -110,8 +110,26 @@ pub struct ComposedPkc<Ae, Ka, Ha> {
     hash: Ha,
 }
 
+/// Hand-written rather than derived, and unbounded in the three backends — see the
+/// note on [`crate::ChannelCipher`]'s impl. The reason is stronger here: a derive
+/// would require `Debug` from all three at once.
+#[cfg(any(feature = "debug", test))]
+impl<Ae, Ka, Ha> core::fmt::Debug for ComposedPkc<Ae, Ka, Ha> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ComposedPkc").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl<Ae, Ka, Ha> defmt::Format for ComposedPkc<Ae, Ka, Ha> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "ComposedPkc(..)");
+    }
+}
+
 impl<Ae, Ka, Ha> ComposedPkc<Ae, Ka, Ha> {
     /// Composes the three backends.
+    #[must_use]
     pub const fn new(aead: Ae, key_agreement: Ka, hash: Ha) -> Self {
         Self {
             aead,
