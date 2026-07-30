@@ -312,6 +312,55 @@ inherited primary key). Invalid key ⇒ hash `-1`.
 > changing the modem preset silently renames every unnamed channel and therefore changes
 > every one of their hashes.
 
+## 11. The frame budget: 255 / 16 / 12, and the "251" comment is stale — TRUE
+
+All three roots are `#define`s sitting together in `src/mesh/RadioInterface.h:20-22`:
+
+```cpp
+#define MAX_LORA_PAYLOAD_LEN 255 // max length of 255 per Semtech's datasheets on SX12xx
+#define MESHTASTIC_HEADER_LENGTH 16
+#define MESHTASTIC_PKC_OVERHEAD 12
+```
+
+So `239 = 255 - 16` and `227 = 239 - 12`, both confirmed. Note that **12 is upstream's
+own constant**, not our arithmetic over the 8-byte tag and 4-byte extra-nonce — worth
+citing that way round, because a firmware change to either component would otherwise
+disagree with us silently.
+
+The limit is enforced against the *real encoder*, not against a field capacity
+(`src/mesh/Router.cpp:749`, in `signedDataFits`):
+
+```cpp
+return sized && encodedSize + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN;
+```
+
+`encodedSize` comes from `pb_get_encoded_size(&encodedSize, &meshtastic_Data_msg, d)`, so
+the bound applies to the whole encoded `Data`, not to its `payload` field alone.
+
+**The `251` in upstream's own `.options` comment is wrong.** `mesh.options:42` says *"the
+actual limit (because of header bytes) on the size of encrypted payloads is 251 bytes,
+but I use 256 here"*. `255 - 16` is 239, and the live gate above uses 239. The comment is
+not load-bearing — the `256` beside it is a buffer capacity, not a limit — so nothing
+upstream is broken by it, but a reader reconciling these numbers meets it and has to pick
+one, and the answer is the code.
+
+> **For #20:** the two protobuf capacities are a different *kind* of quantity and sit on
+> opposite sides of 239. `Data.payload max_size:233` (`mesh.options:24`) is smaller
+> because `Data`'s own protobuf framing shares the same 239 bytes — upstream's comment
+> says so explicitly ("ONLY the bytes that are sent inside of the Data protobuf,
+> excluding protobuf overhead"). `MeshPacket.encrypted max_size:256` (`mesh.options:44`)
+> is larger, an over-provisioned buffer whose stated justification — padding "to
+> encryption block size" — no longer applies, since AES-CTR is a keystream XOR and
+> AES-CCM uses a detached tag, so neither Meshtastic scheme pads. A payload that
+> satisfies 233 can still violate 239 once `Data` is encoded around it, which is the
+> check a sender owes and the reason the firmware sizes the encoder rather than trusting
+> the field capacity.
+
+This claim is a set of constants rather than behaviour, so it is the best candidate in
+this file for **graduating into `oracle/`**: three `#define`s read out of the firmware
+headers would pin them against drift automatically instead of by re-reading. Not done
+here because it regenerates the committed fixture.
+
 ---
 
 ## Corrections to the previously recorded claims

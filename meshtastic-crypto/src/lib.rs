@@ -63,6 +63,7 @@
 )]
 
 mod adapter;
+pub mod budget;
 mod channel;
 mod direct;
 mod error;
@@ -100,21 +101,9 @@ pub use software::SoftwareCrypto;
 #[cfg(feature = "rng")]
 pub use rand_core;
 
-/// Maximum channel-message plaintext that fits a single LoRa frame.
-///
-/// Derivation: LoRa max payload (255) − 16-byte packet header = 239. Channel
-/// (AES-CTR) encryption is length-preserving, so the plaintext bound equals the
-/// ciphertext bound. The frame-budget itself is enforced by the wire layer; this
-/// constant is exported as a documentation aid.
-pub const MAX_CHANNEL_PLAINTEXT: usize = 239;
-
-/// Maximum direct-message (PKC) plaintext that fits a single LoRa frame.
-///
-/// Derivation: 239 usable payload bytes − [`PKC_OVERHEAD`] (12) = 227.
-pub const MAX_PKC_PLAINTEXT: usize = 227;
-
-/// Byte overhead added by PKC (direct-message) encryption.
-///
-/// An 8-byte AES-CCM authentication tag plus a 4-byte little-endian extra-nonce,
-/// appended after the ciphertext.
-pub const PKC_OVERHEAD: usize = 12;
+// The frame-budget constants are defined once, in [`budget`], and re-exported here
+// for the callers that already name them at the crate root. They used to be three
+// independent literals in this file, which is how they came to be read alongside the
+// two protobuf field capacities (233, 256) as if all five were rival answers to one
+// question. See the module docs for what each of the four actually bounds.
+pub use budget::{MAX_CHANNEL_PLAINTEXT, MAX_PKC_PLAINTEXT, PKC_OVERHEAD};

@@ -6,7 +6,7 @@
 
 use zeroize::Zeroizing;
 
-use crate::PKC_OVERHEAD;
+use crate::budget::PKC_OVERHEAD;
 use crate::error::{AeadError, DirectError};
 use crate::keys::{ExtraNonce, NodeNum, PacketId, PrivateKey, PublicKey};
 use crate::nonce::pkc_nonce;
