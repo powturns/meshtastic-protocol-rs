@@ -5,7 +5,7 @@
 //! redacted — so key bytes are neither scattered across the stack nor leaked
 //! through logs.
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::KeyError;
 
@@ -218,6 +218,11 @@ impl Drop for PrivateKey {
     }
 }
 
+/// Asserts the [`Drop`] above to generic code. `zeroize`'s own bounds are written
+/// against this marker, so a caller can require "wipes itself" in a `where` clause
+/// instead of trusting the documentation.
+impl ZeroizeOnDrop for PrivateKey {}
+
 #[cfg(any(feature = "debug", test))]
 impl core::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -258,6 +263,8 @@ impl Drop for AesKey {
         self.zeroize();
     }
 }
+
+impl ZeroizeOnDrop for AesKey {}
 
 #[cfg(any(feature = "debug", test))]
 impl core::fmt::Debug for AesKey {
@@ -310,6 +317,8 @@ impl Drop for ChannelKey {
     }
 }
 
+impl ZeroizeOnDrop for ChannelKey {}
+
 #[cfg(any(feature = "debug", test))]
 impl core::fmt::Debug for ChannelKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -355,3 +364,18 @@ impl TryFrom<&ChannelKey> for AesKey {
 #[cfg_attr(any(feature = "debug", test), derive(Debug))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cleartext;
+
+// Size tripwires (`mem-assert-type-size`). These types are held per channel — the
+// node layer keeps 8 slots — so growth here is multiplied, and every one of them is
+// a byte array plus at most a discriminant. `repr(Rust)` layout is unspecified, so
+// these are deliberately `<=` rather than `==`: they catch a regression (a field
+// added, a variant widened, an alignment bump turning 33 into 40) without breaking
+// the build if a future rustc packs them *better*. Current values on a 32/64-bit
+// host: both key enums 33, both raw keys 32.
+//
+// If one of these ever fires, the fix is to shrink the type, not to raise the bound.
+const _: () = assert!(size_of::<ChannelKey>() <= 33);
+const _: () = assert!(size_of::<AesKey>() <= 33);
+const _: () = assert!(size_of::<PrivateKey>() <= 32);
+const _: () = assert!(size_of::<PublicKey>() <= 32);
+const _: () = assert!(size_of::<ExtraNonce>() <= 4);
