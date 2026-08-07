@@ -376,10 +376,19 @@ one, and the answer is the code.
 > check a sender owes and the reason the firmware sizes the encoder rather than trusting
 > the field capacity.
 
-This claim is a set of constants rather than behaviour, so it is the best candidate in
-this file for **graduating into `oracle/`**: three `#define`s read out of the firmware
-headers would pin them against drift automatically instead of by re-reading. Not done
-here because it regenerates the committed fixture.
+**This claim has graduated into `oracle/`.** It was a set of constants rather than
+behaviour, which made it the best candidate in this file, and
+`meshtastic-wire/tests/oracle_layout.rs` now asserts all three roots against
+`oracle/layout.cpp`'s dump of the real firmware headers — along with the derived 239 and
+227, recomputed from upstream's roots rather than read from ours. Re-reading is no
+longer how this claim is maintained; a firmware bump plus `oracle/run.sh` is.
+
+The same pass took the header's own layout with it (`sizeof`, `offsetof`, the
+`PACKET_FLAGS_*` masks and shift, `HOP_MAX`/`HOP_RELIABLE`, `NO_RELAY_NODE`, both
+broadcast addresses, the origin-bitfield bits, and whole headers serialized by
+upstream's `PacketHeader` struct). Claims 5 and 11 are therefore the two entries here
+whose *byte-level* content is now machine-checked; the rest of this file remains prose
+evidence, with the weaker guarantee that implies.
 
 ---
 

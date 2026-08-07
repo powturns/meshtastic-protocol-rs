@@ -219,18 +219,23 @@ the direct budget is what stops an over-large DM. The channel one is also what w
 catch a field-offset error in the header, since the receiver rebuilds the AES nonce from
 the parsed `from`/`id` rather than being handed them.
 
+**The layout is pinned against the firmware itself**, not only against a hand-written
+vector: `tests/oracle_layout.rs` consumes a committed fixture that `oracle/layout.cpp`
+produced by including the real firmware headers — `sizeof`/`offsetof` over upstream's
+own `PacketHeader`, the `PACKET_FLAGS_*` masks and shift, the frame-budget roots, the
+reserved values, and whole headers serialized by that struct. This matters because a
+field-offset or endianness error is self-consistent: two nodes running this port would
+interoperate with each other and with no real hardware, and neither a round-trip test
+nor a vector written from the same reading as the code could see it.
+
 Not here yet:
 
-- **Oracle parity.** This is the largest gap, and CLAUDE.md is explicit that "parity
-  fixtures are not optional once a layout is involved". The layout is pinned by reading
-  the firmware and by a hand-written byte vector, not by executing firmware code. Per the repo's own rule — "anything that
-  later becomes a byte layout should graduate into the oracle" — `beginSending` is the
-  natural case to dump. It is not free: that function reaches into `radioBuffer`, the
-  packet pool and global config, so it needs more environment than the crypto cases do.
-  A much cheaper first step, which is still "read upstream" rather than reimplement it,
-  is to dump `offsetof`/`sizeof` over the real `PacketHeader` struct plus the four
-  `PACKET_FLAGS_*` masks — that alone would pin every field offset, the endianness and
-  the flag layout against drift.
+- **The flags packing *expression*.** The oracle pins the struct layout, the masks, the
+  shift and the constants, which covers everything a misreading could get wrong. What it
+  does not execute is the three-line pack in `beginSending` and its inverse in
+  `RadioLibInterface` — those need `radioBuffer`, the packet pool and global config to
+  reach. Small marginal return; worth doing only if that environment gets stood up for
+  another reason.
 - **A borrowed encode path.** `body::encode` takes the generated `Data`, which holds its
   payload in an owned `heapless::Vec<u8, 233>` — so building one copies the payload, and
   the struct is a few hundred bytes of transient stack. Deliberate for now: the

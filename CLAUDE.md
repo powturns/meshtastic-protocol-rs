@@ -302,10 +302,14 @@ only then a custom implementation — kept minimal, isolated, and well-tested.
 ## The parity oracle — verify against upstream, don't infer
 
 `oracle/` executes the **real Meshtastic firmware code** on the host and dumps
-reference values; `meshtastic-crypto/tests/oracle_parity.rs` reproduces each case
-through our API and asserts byte equality. The fixture is committed with the firmware
-and `meshtastic/Crypto` commit hashes in its header, so `cargo test` needs no C++
-toolchain. Regenerate with `MESHTASTIC_FIRMWARE=... oracle/run.sh`.
+reference values; the Rust side reproduces each case through our API and asserts byte
+equality. Two generators, two committed fixtures, two consumers:
+`generate.cpp` → `meshtastic-crypto/tests/oracle_parity.rs` (cryptographic values), and
+`layout.cpp` → `meshtastic-wire/tests/oracle_layout.rs` (the 16-byte header's shape and
+the constants around it). Each fixture carries the firmware commit in its header, so
+`cargo test` needs no C++ toolchain. Regenerate both with
+`MESHTASTIC_FIRMWARE=... oracle/run.sh`; against an unchanged firmware that must
+reproduce them byte-identically.
 
 **Prefer this over reading the source, and never prefer a summary to either.** Two
 concrete lessons already paid for:
@@ -313,11 +317,13 @@ concrete lessons already paid for:
 - The `expand_psk` "deviation from the firmware" documented in this repo for months was
   **fabricated** — `Channels::getKey` zero-fills and rounds the length up exactly as we
   do. It came from a second-hand summary that nobody checked against `Channels.cpp`.
-- The facts the oracle pins hardest (PKC nonce at byte 4; `Ctr32BE` counter) are ones
-  where a wrong implementation is *self-consistent*: two nodes running the bug would
-  interoperate with each other and with no real hardware. Round-trip tests are blind to
-  that class of error by construction, which is why parity fixtures are not optional
-  once a layout is involved.
+- The facts the oracle pins hardest (PKC nonce at byte 4; `Ctr32BE` counter; the
+  header's field offsets and endianness) are ones where a wrong implementation is
+  *self-consistent*: two nodes running the bug would interoperate with each other and
+  with no real hardware. Round-trip tests are blind to that class of error by
+  construction, and so is a hand-written byte vector — it is written from the same
+  reading as the code, so it can catch a typo but never a misreading. That is why
+  parity fixtures are not optional once a layout is involved.
 
 Rules for extending it:
 
@@ -326,7 +332,14 @@ Rules for extending it:
   the firmware — the exact failure the oracle exists to catch. Reach protected members
   with a subclass, not a copy.
 - Read upstream constants **out of upstream** (`run.sh` extracts the pinned Crypto
-  commit from `variants/*/*.ini`), for the same reason.
+  commit from `variants/*/*.ini`; `layout.cpp` emits `sizeof`/`offsetof`/`#define`
+  values by including the firmware's headers), for the same reason. Where a value
+  cannot be *called* for, having the compiler answer from upstream's own declaration is
+  the next best thing — and is still not the same as transcribing it.
+- Assert against **behaviour, not private constants**, on the Rust side. `oracle_layout.rs`
+  checks that upstream's `PACKET_FLAGS_*` masks decode to our corresponding accessors
+  and to nothing else; comparing two copies of a literal would pass whatever either
+  meant.
 - Scaffolding in `oracle/stubs` and `oracle/glue.cpp` may only stand in for the
   *environment*. Anything that could influence an emitted value must either be real or
   abort — `glue.cpp`'s RNG calls `abort()` rather than returning fake bytes.
@@ -337,8 +350,14 @@ of layers we have not built, with no value to compare — is recorded in
 with `file:line` citations. Same discipline, weaker evidence: cite the source, quote the
 code, and re-read it rather than trusting the note. That pass corrected two claims that had
 survived on a single reading, including `relay_node = own & 0xFF` — the firmware maps a zero
-low byte to `0xFF`, because `0` means "no relay". Anything in that file that later becomes a
-byte layout should graduate into the oracle rather than stay prose.
+low byte to `0xFF`, because `0` means "no relay". A third was corrected later: the frame
+budget was cited to `signedDataFits` (`Router.cpp:749`), which is the XEdDSA *signing*
+gate, not either transmit gate (`:825` channel, `:869` direct) — a citation that lands on
+matching arithmetic reads as correct, so re-check the function, not just the line.
+
+Anything in that file that later becomes a byte layout should graduate into the oracle
+rather than stay prose. Claim 11 (the frame-budget roots) has done so, taking the header
+layout with it.
 
 ## Protocol testing
 
