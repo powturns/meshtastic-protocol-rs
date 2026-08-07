@@ -44,13 +44,22 @@ enum EncryptionScheme {
 -- Value Types
 ------------------------------------------------------------
 
--- A node address on the mesh. NodeNum is a u32 on the wire; the broadcast
--- (all-nodes) address is 0xFFFFFFFF. Modelled as a value so addresses compare by
--- structure.
+-- A node address on the mesh. NodeNum is a u32 on the wire. Modelled as a value so
+-- addresses compare by structure.
+--
+-- **Two addresses are broadcast, not one.** The firmware's isBroadcast is
+-- `dest == NODENUM_BROADCAST || dest == NODENUM_BROADCAST_NO_LORA` (NodeDB.cpp:661),
+-- i.e. 0xFFFFFFFF *or* 1. The second is reserved for delivery over non-LoRa
+-- transports (MQTT, BLE mesh) and a LoRa node must never originate to it. Getting
+-- this wrong in the receive direction is the worse error: the firmware tests
+-- `!isBroadcast(p->to)` to decide whether a frame is even a candidate for PKC
+-- decryption, so treating 1 as an ordinary address makes a frame addressed to it
+-- look like a direct message to node 1.
 value NodeAddress {
     node_num: Integer
-    -- Derived: the all-nodes broadcast address.
-    is_broadcast: node_num = 4_294_967_295
+    -- Derived: an all-nodes address of either kind.
+    is_broadcast: node_num = config.broadcast_address
+        or node_num = config.broadcast_no_lora_address
 }
 
 -- A symmetric channel key. Zero length means the channel is unencrypted.
@@ -111,18 +120,68 @@ value FrameHeader {
     via_mqtt: Boolean
     hop_start: Integer
     channel_hash: Integer    -- 1-byte channel hash (0 for a PKC DM)
-    next_hop: Integer        -- 0 for a leaf node
-    relay_node: Integer      -- 0 for a leaf node
-    -- Derived: hops travelled so far. Also parsed for wire completeness; a leaf
-    -- node observes but does not act on the hop count.
-    hops_travelled: hop_start - hop_limit
+    -- Next-hop preference. 0 means none, and a leaf node sends none.
+    next_hop: Integer
+    -- Last byte of the NodeNum of the node that relayed this frame. 0 means "no
+    -- relay", so it is NOT simply `node_num & 0xFF`: getLastByteOfNodeNum
+    -- (NodeDB.h:305) maps a zero low byte to 0xFF, because 0 is reserved. A node
+    -- whose number ends in 0x00 that advertised 0 would be invisible as a relay.
+    --
+    -- A leaf node does NOT send 0 here. The firmware sets relay_node to itself on
+    -- every send (Router.cpp:338), and the cost of omitting it falls on the sender:
+    -- a peer that receives 0 cannot resolve who relayed the frame, never learns a
+    -- route back, and floods its replies instead of unicasting them.
+    relay_node: Integer
+    -- Derived: hops travelled so far. Saturating at zero, not subtracting: nothing
+    -- stops a sender putting hop_start < hop_limit on the wire, and the firmware
+    -- treats that as provably corrupt (classifyHopStart returns INVALID) rather than
+    -- as a negative hop count. Parsed for wire completeness; a leaf node observes
+    -- but does not act on the value.
+    hops_travelled: if hop_start > hop_limit: hop_start - hop_limit else: 0
 }
+
+-- Two rules the on-air header obeys that are not visible in its layout, recorded
+-- here because a re-derivation from this specification would otherwise miss them.
+-- Both are implemented in meshtastic-wire and cited there to firmware 5cf3463.
+--
+-- 1. A zero hop_start invalidates next_hop and relay_node. The sender predates
+--    firmware 2.3 and never populated them, so a receiver discards both
+--    (RadioLibInterface.cpp:681-683). Header decoding is therefore *lossy* on those
+--    two bytes, and current firmware emits such frames itself.
+-- 2. want_ack is never set on a broadcast. Router::send clears it unconditionally
+--    before transmitting (Router.cpp:330-332); a broadcast that asks every hearer
+--    for an acknowledgement is not something the protocol has, and relays promote
+--    such a packet's transmit priority.
 
 -- The application-level payload: a PortNum plus opaque bytes. Serialized and
 -- encrypted on send, decoded and delivered to the application on receive.
+--
+-- **payload_length and encoded_length are different quantities, and the size rules
+-- use the second one.** payload_length is the caller's byte string; encoded_length
+-- is what the protobuf encoder produces around it — the portnum, the payload's tag
+-- and length prefix, the mandatory origin bitfield, and any other field set. The
+-- firmware gates transmission on the encoded size, from the real encoder
+-- (`numbytes = pb_encode_to_bytes(...)`, Router.cpp:788, gated at :825 and :869),
+-- never on the payload length or on a field capacity.
+--
+-- The gap is not a rounding error. The payload field's own capacity is 233 bytes,
+-- and the cheapest framing around it is 7 — so a 233-byte payload encodes to 240
+-- and cannot be sent at all, though every field capacity is satisfied. Any rule
+-- here that compared payload_length against the budget would admit frames that do
+-- not fit on the air.
 value Data {
     portnum: PortNum
-    payload_length: Integer   -- length of the byte payload
+    payload_length: Integer   -- length of the caller's byte payload
+    -- Serialized length of the whole Data message. Always > payload_length.
+    encoded_length: Integer
+    -- The origin bitfield the sender must stamp before encoding (Router.cpp:763-766).
+    -- Modelled because its presence is load-bearing on the receiving side, not
+    -- because a leaf reads it: current firmware uses it to tell a modern zero-hop
+    -- packet from a pre-2.3.0 sender, and drops a hop_start = 0 packet that lacks
+    -- one *after* decrypting it (classifyHopStart, NodeDB.cpp:3065; the drop is at
+    -- Router.cpp:967-977). It also costs 2 bytes, so it must be counted in
+    -- encoded_length rather than added afterwards.
+    has_origin_bitfield: Boolean
 }
 
 -- The routable unit: the logical mesh packet, independent of its on-wire
@@ -184,6 +243,11 @@ entity Channel {
 config {
     -- Broadcast (all-nodes) address: 0xFFFFFFFF.
     broadcast_address: Integer = 4_294_967_295
+
+    -- NODENUM_BROADCAST_NO_LORA (MeshTypes.h:13). Also a broadcast address for the
+    -- purpose of isBroadcast, but reserved for non-LoRa transports: never originate
+    -- to it from a LoRa node.
+    broadcast_no_lora_address: Integer = 1
 
     -- On-wire PortNum values.
     portnum_text_message: Integer = 1

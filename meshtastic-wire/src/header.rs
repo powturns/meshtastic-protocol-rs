@@ -46,13 +46,22 @@ pub const BROADCAST_NO_LORA: NodeNum = NodeNum(1);
 ///     15     1  relay_node    last byte of a NodeNum, 0 = none
 /// ```
 ///
-/// # Not quite a bijection
+/// # Not a bijection, including on headers this type can hold
 ///
-/// [`FrameHeader::encode`] and [`FrameHeader::decode`] round-trip every header this
-/// type can hold, but `decode` is *not* the inverse of `encode` on arbitrary
-/// 16-byte strings: a `hop_start` of zero discards the `next_hop` and `relay_node`
-/// bytes. That is upstream's rule, not a simplification — see
-/// [`FrameHeader::decode`].
+/// `decode(encode(h)) == h` fails for a header that pairs a zero `hop_start` with a
+/// `next_hop` or `relay_node`, and that header is **constructible through the public
+/// API** — `Flags::originating(HopLimit::ZERO)` then [`FrameHeader::with_relay_node`].
+/// `encode` writes both bytes and `decode` then discards them, because upstream says
+/// to; see [`FrameHeader::decode`] for the rule and the firmware citation.
+///
+/// So this type admits a state that is not wire-representable. That is deliberate
+/// rather than an oversight: current firmware emits exactly those bytes (it sets
+/// `relay_node` on every send while `hop_start` only tracks a non-zero `hop_limit`),
+/// so refusing to build one would put us out of step with the sender we are
+/// imitating, and normalising on `encode` would mean our frames differed from
+/// upstream's on the air. What follows for a caller is narrower: do not assume a
+/// header survives a round trip unchanged, and compare *encoded bytes* rather than
+/// `FrameHeader` values when checking a frame against what was sent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -67,14 +76,27 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// Builds a header with no `next_hop` preference and no `relay_node` — the
-    /// values a leaf node sends.
+    /// Builds a header with no `next_hop` preference and no `relay_node`.
     ///
-    /// Add either with [`FrameHeader::with_next_hop`] /
-    /// [`FrameHeader::with_relay_node`]. Note that upstream sets `relay_node` to
-    /// itself on *every* send (`src/mesh/Router.cpp:338`), so a node that
-    /// participates in routing will want `with_relay_node(NodeSuffix::of(own))`;
-    /// leaving it absent is legal but tells neighbours nothing about the route back.
+    /// # You almost certainly want `with_relay_node`
+    ///
+    /// Upstream sets `relay_node` to itself on **every** send, at all three levels
+    /// (`src/mesh/Router.cpp:338`, `FloodingRouter.cpp:22`, `NextHopRouter.cpp:26`),
+    /// and it is the only field a client cannot supply — `MeshService.cpp:249` clears
+    /// whatever the phone sent, so the firmware is its sole writer. A frame without
+    /// it is legal but unusual.
+    ///
+    /// The cost of omitting it falls on **this node**, not on the relays, which is
+    /// the opposite of what it looks like. A peer that receives our frame with
+    /// `relay_node = 0` cannot resolve who relayed it — `NodeDB::resolveLastByte`
+    /// returns early on zero — so it never learns a route back to us and never sets
+    /// a `next_hop` on its replies. Our own inbound ACKs and direct messages then
+    /// flood the mesh instead of taking a directed path, permanently, because that
+    /// byte is the only place the route could have been learned from.
+    ///
+    /// So: `FrameHeader::new(..).with_relay_node(NodeSuffix::of(own_address))` is the
+    /// normal call, and this constructor leaves it absent only because a header
+    /// cannot know the address of the node building it.
     #[must_use]
     pub const fn new(
         to: NodeNum,
@@ -354,6 +376,34 @@ mod tests {
         // lossiness stays a documented decision rather than becoming a surprise.
         assert_ne!(h.encode(), bytes);
         assert_eq!(h.encode()[14..], [0x00, 0x00]);
+    }
+
+    #[test]
+    fn a_constructible_header_can_fail_to_round_trip() {
+        // The asymmetry reached from the *builder* side rather than by mutating raw
+        // bytes: this header is legal, is what current firmware emits, and does not
+        // come back equal to itself. Pinned so the claim on `FrameHeader` stays true
+        // — an earlier version of that doc said the round trip held for every header
+        // the type can hold, and this is the counter-example.
+        let h = FrameHeader::new(
+            BROADCAST,
+            NodeNum(0x1234_5678),
+            PacketId(1),
+            Flags::originating(HopLimit::ZERO),
+            ChannelHash(8),
+        )
+        .with_relay_node(NodeSuffix::of(NodeNum(0x1234_5678)))
+        .with_next_hop(NodeSuffix::of(NodeNum(0x1234_56AB)));
+
+        let back = FrameHeader::decode(&h.encode());
+        assert_ne!(back, h);
+        assert_eq!(back.relay_node(), None);
+        assert_eq!(back.next_hop(), None);
+
+        // The bytes are still the ones the firmware would have put on the air — it
+        // is the *interpretation* that drops them, not the encoding.
+        assert_eq!(h.encode()[14], 0xAB);
+        assert_eq!(h.encode()[15], 0x78);
     }
 
     #[test]

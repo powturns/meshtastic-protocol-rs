@@ -19,11 +19,14 @@
 //!     BROADCAST, ChannelHash, Flags, Frame, FrameHeader, HopLimit, NodeNum, PacketId,
 //! };
 //!
+//! // `want_ack` is deliberately not set: upstream clears it on every broadcast
+//! // before transmitting (`Router.cpp:330-332`), so asking for one here would put a
+//! // frame on the air that no firmware node produces. See `Flags::with_want_ack`.
 //! let header = FrameHeader::new(
 //!     BROADCAST,                           // to
 //!     NodeNum(0x1234_5678),                // from
 //!     PacketId(0xC0FF_EE01),               // id
-//!     Flags::originating(HopLimit::RELIABLE).with_want_ack(true),
+//!     Flags::originating(HopLimit::RELIABLE),
 //!     ChannelHash(0x08),                   // the default channel's hash
 //! );
 //!

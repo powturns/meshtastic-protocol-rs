@@ -150,6 +150,29 @@ impl Flags {
     }
 
     /// Requests (or clears) an acknowledgement for this packet.
+    ///
+    /// # Never set this on a broadcast
+    ///
+    /// Upstream clears it unconditionally before transmitting
+    /// (`src/mesh/Router.cpp:330-332`):
+    ///
+    /// ```text
+    /// // Never set the want_ack flag on broadcast packets sent over the air.
+    /// if (isBroadcast(p->to))
+    ///     p->want_ack = false;
+    /// ```
+    ///
+    /// so no firmware node emits such a frame, and one is not harmless. Every relay
+    /// that hears it runs `fixPriority`, which promotes a `want_ack` packet to
+    /// `Priority_RELIABLE` — so the broadcast jumps ahead of ordinary traffic in each
+    /// relay's transmit queue, and can evict a lower-priority packet when that queue
+    /// is full. A broadcast asking for acknowledgement from everyone who hears it is
+    /// not a thing the protocol has.
+    ///
+    /// This is **not** enforced here. `Flags` does not know the destination — that
+    /// lives in [`FrameHeader`](crate::FrameHeader) — and pairing the two is a policy
+    /// decision belonging to the layer that decides what to send. `meshtastic-node`
+    /// owes this check; the codec only records what it is told.
     #[must_use]
     pub const fn with_want_ack(mut self, want_ack: bool) -> Self {
         self.want_ack = want_ack;
@@ -296,6 +319,19 @@ mod tests {
                 .to_bits(),
             0x08
         );
+    }
+
+    #[test]
+    fn via_mqtt_is_bit_four() {
+        // The builders are the only untested path into these bits otherwise:
+        // `every_byte_round_trips` goes through `from_bits`, so a builder that wrote
+        // the wrong field would be invisible to it.
+        let f = Flags::originating(HopLimit::ZERO).with_via_mqtt(true);
+        assert_eq!(f.to_bits(), 0x10);
+        assert!(f.via_mqtt());
+        assert!(!f.want_ack(), "the builders must not cross-write");
+
+        assert_eq!(f.with_via_mqtt(false).to_bits(), 0x00);
     }
 
     #[test]

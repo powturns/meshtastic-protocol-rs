@@ -4,15 +4,19 @@ The Meshtastic on-air frame codec: a 16-byte header, the flags byte packed into 
 and the payload that follows. `no_std`, no-alloc, sans-io, no state.
 
 ```rust
-use meshtastic_wire::{BROADCAST, ChannelHash, Flags, Frame, FrameHeader, HopLimit, NodeNum, PacketId};
+use meshtastic_wire::{
+    BROADCAST, ChannelHash, Flags, Frame, FrameHeader, HopLimit, NodeNum, NodeSuffix, PacketId,
+};
 
+// No `want_ack`: upstream clears it on every broadcast before transmitting.
 let header = FrameHeader::new(
     BROADCAST,
     NodeNum(0x1234_5678),
     PacketId(0xC0FF_EE01),
-    Flags::originating(HopLimit::RELIABLE).with_want_ack(true),
+    Flags::originating(HopLimit::RELIABLE),
     ChannelHash(0x08),
-);
+)
+.with_relay_node(NodeSuffix::of(NodeNum(0x1234_5678)));
 
 let mut out = [0u8; 255];
 let n = Frame::new(header, b"already-encrypted body").encode(&mut out).unwrap();
@@ -54,18 +58,29 @@ if (numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_PKC_OVERHEAD > MAX_LORA_PAY
     return meshtastic_Routing_Error_TOO_LARGE;                                         // :869 direct: <= 227
 ```
 
-Hence `body::Scheme`, which `encode` requires rather than guessing. Worked example:
-`PortNum::PrivateApp` (256 — a two-byte varint) with a full 233-byte payload encodes to
-exactly 239 bytes, the entire channel budget. Setting `want_response` on that body makes
-it untransmittable while every field capacity is still satisfied, and makes it
-untransmittable as a DM 12 bytes sooner. Both cases are pinned by tests.
+Hence `body::Scheme`, which `encode` requires rather than guessing. The sharpest
+consequence: **a full-capacity 233-byte payload can never be sent at all.** The cheapest
+legal framing around it is 7 bytes (2 portnum, 3 payload tag + two-byte length, 2 origin
+bitfield) and only 6 are left over the budget — so a `Data` can satisfy every field
+capacity it has and still have no legal encoding. The largest that does fit a channel
+frame is 232 bytes on a one-byte portnum; 220 on a DM.
 
-Two smaller rules the module enforces:
+Three more rules the module applies:
 
+- **The origin bitfield is stamped, and it is not optional.** `encode` takes `&mut Data`
+  and sets `Data.bitfield` before sizing, mirroring `perhapsEncode`'s `isFromUs` branch
+  (`Router.cpp:763-770`). Current firmware uses its *presence* to tell a modern zero-hop
+  packet from a pre-2.3.0 sender that never populated `hop_start`: `classifyHopStart`
+  (`NodeDB.cpp:3065`) returns `VALID` for `hop_start == 0` only if the decoded packet has
+  one, and `Router::handleReceived` drops anything not `VALID` *after* decryption
+  (`Router.cpp:967-977`, under `MESHTASTIC_PREHOP_DROP`, default 1). Without it, a frame
+  sent with `HopLimit::ZERO` decrypts correctly at every receiver and is then silently
+  discarded — and no MQTT gateway uplinks anything we send. It costs 2 bytes, which is
+  why it has to be stamped before the gate rather than after.
 - **Portnum 0 is refused on both sides.** It is the proto3 default, so it is *omitted*
   from the wire and comes back as `UnknownApp`, which every receiver rejects
-  (`Router.cpp:626`, and condition 3 of the channel loop's acceptance predicate). An
-  error at the call site beats a frame nobody accepts.
+  (`Router.cpp:606-626`, and the `portnum != UNKNOWN_APP` condition of the channel
+  loop's acceptance predicate). An error at the call site beats a frame nobody accepts.
 - **`decode` clears its target first.** Protobuf decode merges, so a receive path
   reusing one `Data` across a trial-decryption loop would otherwise inherit fields from
   a failed candidate.
@@ -112,9 +127,11 @@ reproduce, each cited at its definition to firmware commit `5cf3463` — the com
 1. **A zero `hop_start` invalidates the last two bytes.** The sender predates firmware
    2.3, so `next_hop` and `relay_node` mean nothing and are dropped
    (`RadioLibInterface.cpp:681-683`). Applied in `FrameHeader::decode`, which is
-   consequently *not* the inverse of `encode` on arbitrary bytes — current firmware
-   emits such frames itself, since `relay_node` is set on every send while `hop_start`
-   only equals a non-zero `hop_limit`.
+   consequently *not* the inverse of `encode` — and not only on arbitrary bytes: the
+   header pairing a zero `hop_start` with a `relay_node` is constructible through the
+   public API, and is what current firmware emits, since `relay_node` is set on every
+   send while `hop_start` only tracks a non-zero `hop_limit`. Compare encoded bytes, not
+   `FrameHeader` values, when checking a received frame against what was sent.
 2. **A node's own suffix is never zero.** `getLastByteOfNodeNum` maps a `0x00` low byte
    to `0xFF` (`NodeDB.h:305`), because `0` is `NO_RELAY_NODE`. Writing this as
    `(num & 0xFF) as u8` is a 1-in-256 interop bug that no round-trip test would catch;
@@ -129,7 +146,31 @@ reproduce, each cited at its definition to firmware commit `5cf3463` — the com
    (`Router.cpp:364-365`). `Flags::originating` is the constructor that applies it;
    relays leave `hop_start` alone, which is what makes `hops_travelled` meaningful.
 
-A fifth, smaller one: `is_broadcast` accepts **both** `0xFFFF_FFFF` and `1`, matching
+Two more that the codec deliberately does **not** enforce, because they pair the header
+with the flags byte or with node configuration, and that is policy rather than layout —
+`meshtastic-node` owes both:
+
+- **Never set `want_ack` on a broadcast.** `Router::send` clears it unconditionally
+  (`Router.cpp:330-332`), so no firmware node emits one, and it is not harmless: every
+  relay's `fixPriority` promotes a `want_ack` packet to `Priority_RELIABLE`, so it jumps
+  the transmit queue and can evict a lower-priority packet.
+- **Set `relay_node` to yourself on every send.** Upstream does, at all three levels
+  (`Router.cpp:338`, `FloodingRouter.cpp:22`, `NextHopRouter.cpp:26`), and the cost of
+  omitting it falls on *us*: a peer that receives `relay_node = 0` cannot resolve who
+  relayed the frame, so it never learns a route back and its ACKs and DMs to us flood
+  the mesh instead of taking a directed path.
+- **Never send `id == 0`, and drop a frame whose `from` is the broadcast address.**
+  Upstream generates a fresh id if one is missing (`MeshService.cpp:251`), refuses to
+  relay a zero-id broadcast (`NextHopRouter.cpp:208`) and never deduplicates one
+  (`PacketHistory.cpp:70`); and it drops `from == NODENUM_BROADCAST` outright
+  (`Router.cpp:1093`).
+
+The line the codec draws: it implements what the *radio interface* does to a frame
+(`from == 0`, the `hop_start` rule, the layout), and leaves what the *router* does to
+`meshtastic-node`. That is why `from == 0` is rejected here and `from == BROADCAST` is
+not — the first is `RadioLibInterface`, the second is `Router`.
+
+A last one, which the codec does apply: `is_broadcast` accepts **both** `0xFFFF_FFFF` and `1`, matching
 `isBroadcast` (`NodeDB.cpp:661`) — `1` is `NODENUM_BROADCAST_NO_LORA`, reserved for
 non-LoRa transports. Treating only `0xFFFF_FFFF` as broadcast would make a frame
 addressed to `1` look like a direct message to node 1, and upstream uses this exact
@@ -167,7 +208,8 @@ of this is on by default.
 Both ends are complete and tested: exhaustive flags round-trips, a hand-pinned byte
 layout, boundary lengths (empty payload, a 239-byte payload filling a frame exactly, one
 byte over), truncated and over-long input, the exact-budget body cases in both schemes,
-and the merge-semantics trap on decode.
+the origin bitfield surviving to a receiver in all four bit combinations, and the
+merge-semantics trap on decode.
 
 `tests/layering.rs` carries the tests worth having, because every layer hands the next
 one a *length* and an off-by-one in any of them survives all three modules' own unit
@@ -179,11 +221,16 @@ the parsed `from`/`id` rather than being handed them.
 
 Not here yet:
 
-- **Oracle parity.** The layout is pinned by reading the firmware and by a hand-written
-  byte vector, not by executing firmware code. Per the repo's own rule — "anything that
+- **Oracle parity.** This is the largest gap, and CLAUDE.md is explicit that "parity
+  fixtures are not optional once a layout is involved". The layout is pinned by reading
+  the firmware and by a hand-written byte vector, not by executing firmware code. Per the repo's own rule — "anything that
   later becomes a byte layout should graduate into the oracle" — `beginSending` is the
   natural case to dump. It is not free: that function reaches into `radioBuffer`, the
   packet pool and global config, so it needs more environment than the crypto cases do.
+  A much cheaper first step, which is still "read upstream" rather than reimplement it,
+  is to dump `offsetof`/`sizeof` over the real `PacketHeader` struct plus the four
+  `PACKET_FLAGS_*` masks — that alone would pin every field offset, the endianness and
+  the flag layout against drift.
 - **A borrowed encode path.** `body::encode` takes the generated `Data`, which holds its
   payload in an owned `heapless::Vec<u8, 233>` — so building one copies the payload, and
   the struct is a few hundred bytes of transient stack. Deliberate for now: the

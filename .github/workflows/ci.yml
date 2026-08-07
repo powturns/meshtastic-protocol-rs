@@ -40,6 +40,20 @@ jobs:
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # NOT redundant with the line above, and the omission of `--all-targets` is the
+      # entire point. Each crate has a self dev-dependency that enables `debug` (so
+      # `cargo test` can format these types), and Cargo unifies that across the dev
+      # graph — which means `--all-targets` lints the library with `debug` ON and
+      # never looks at the configuration that actually ships. Verified: a
+      # `#[cfg(not(feature = "debug"))]` fn containing `.unwrap()` passes the line
+      # above and fails this one. Without it the no-panic policy, which CLAUDE.md
+      # calls absolute, is unenforced on exactly the build that goes on the device.
+      #
+      # `--no-default-features` is a no-op today (every crate has `default = []`) and
+      # is there so that adding a default feature cannot quietly re-hide this.
+      - run: cargo clippy --workspace --no-default-features -- -D warnings
+
       - run: cargo test --workspace
 
       # The default feature set is what ships on the device, and a green host test run
@@ -83,6 +97,10 @@ jobs:
           - ""
           # The realistic firmware build.
           - "software,defmt"
+          # `debug` is what pulls `core::fmt` and the `Display` impls in, so it is the
+          # feature most likely to break a bare-metal build; the two rows above never
+          # exercise it on a target.
+          - "software,debug"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,23 +116,26 @@ jobs:
           cargo build -p meshtastic-crypto --target ${{ matrix.target }} \
             --no-default-features ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
 
-      # meshtastic-proto's feature names differ (no `software`), so it is built
-      # separately rather than forcing a shared matrix axis that does not exist.
+      # meshtastic-proto's and meshtastic-wire's feature names differ from crypto's
+      # (neither has `software`), so they are built with their own feature lists
+      # rather than forcing a shared matrix axis that does not exist. Both get
+      # `debug` as well as `defmt`, for the reason given on the matrix above.
       - name: Build meshtastic-proto
         run: |
-          cargo build -p meshtastic-proto --target ${{ matrix.target }} --no-default-features
-          cargo build -p meshtastic-proto --target ${{ matrix.target }} \
-            --no-default-features --features defmt
+          for f in "" "defmt" "debug"; do
+            cargo build -p meshtastic-proto --target ${{ matrix.target }} \
+              --no-default-features ${f:+--features "$f"}
+          done
 
-      # Same reasoning as proto: meshtastic-wire has no `software` feature. Its
-      # `defmt` build is the one worth having, because enabling it here also enables
-      # `meshtastic-crypto/defmt` — a mismatch between the two would only show up on
-      # a target build.
+      # Enabling a feature here also enables it in meshtastic-crypto and
+      # meshtastic-proto, whose types wire's contain — a mismatch between the three
+      # would only show up on a target build.
       - name: Build meshtastic-wire
         run: |
-          cargo build -p meshtastic-wire --target ${{ matrix.target }} --no-default-features
-          cargo build -p meshtastic-wire --target ${{ matrix.target }} \
-            --no-default-features --features defmt
+          for f in "" "defmt" "debug" "debug,defmt"; do
+            cargo build -p meshtastic-wire --target ${{ matrix.target }} \
+              --no-default-features ${f:+--features "$f"}
+          done
 
   docs:
     name: rustdoc

@@ -8,11 +8,13 @@
 //! order or the endianness wrong, decryption produces garbage rather than a
 //! comparison failure on a byte array.
 
+use meshtastic_crypto::budget::PKC_OVERHEAD;
 use meshtastic_crypto::{
     ChannelCipher, ChannelHash, EncryptOutcome, ExtraNonce, PrivateKey, PublicKey,
     SoftwareDirectCipher, channel_hash, expand_psk,
 };
 use meshtastic_proto::meshtastic_::{Data, PortNum};
+use meshtastic_wire::body::OkToMqtt;
 use meshtastic_wire::{
     BROADCAST, Flags, Frame, FrameHeader, HEADER_LEN, HopLimit, LORA_MAX_PAYLOAD,
     MAX_ENCRYPTED_PAYLOAD, NodeNum, NodeSuffix, PacketId, body,
@@ -199,9 +201,9 @@ fn a_text_message_goes_out_on_a_channel_and_comes_back() {
     let cipher = ChannelCipher::software();
 
     // --- send: body -> encode -> encrypt in place -> frame
-    let out = body::new(PortNum::TextMessageApp, b"hello mesh").unwrap();
+    let mut out = body::new(PortNum::TextMessageApp, b"hello mesh").unwrap();
     let mut buf = [0u8; MAX_ENCRYPTED_PAYLOAD];
-    let n = body::encode(&out, body::Scheme::Channel, &mut buf).unwrap();
+    let n = body::encode(&mut out, body::Scheme::Channel, OkToMqtt::Denied, &mut buf).unwrap();
     assert_eq!(
         cipher
             .encrypt(&key, PACKET_ID, SENDER, &mut buf[..n])
@@ -251,9 +253,10 @@ fn a_direct_message_goes_out_under_pkc_and_comes_back() {
 
     // --- send. Note the budget: `Scheme::Direct`, because the 12-byte overhead the
     // cipher is about to append has to fit the same frame.
-    let out = body::new(PortNum::TextMessageApp, b"for your eyes only").unwrap();
+    let mut out = body::new(PortNum::TextMessageApp, b"for your eyes only").unwrap();
     let mut buf = [0u8; MAX_ENCRYPTED_PAYLOAD];
-    let plain_len = body::encode(&out, body::Scheme::Direct, &mut buf).unwrap();
+    let plain_len =
+        body::encode(&mut out, body::Scheme::Direct, OkToMqtt::Denied, &mut buf).unwrap();
     let n = cipher
         .encrypt(
             &alice_priv,
@@ -265,7 +268,7 @@ fn a_direct_message_goes_out_under_pkc_and_comes_back() {
             plain_len,
         )
         .unwrap();
-    assert_eq!(n, plain_len + 12, "tag plus extra-nonce");
+    assert_eq!(n, plain_len + PKC_OVERHEAD, "tag plus extra-nonce");
 
     // Channel hash 0 is the *only* marking a PKC frame carries — `pki_encrypted` and
     // `public_key` are phone-API fields of the protobuf `MeshPacket`, not header bytes.
@@ -309,20 +312,20 @@ fn the_direct_budget_is_what_stops_an_over_large_dm() {
     // 230 bytes of payload is a legal channel message and an illegal direct one, and
     // the gate has to catch it *before* the cipher appends 12 more bytes — otherwise
     // the frame is only found to be over-long once it is built.
-    let out = body::new(PortNum::TextMessageApp, &[0u8; 230]).unwrap();
+    let mut out = body::new(PortNum::TextMessageApp, &[0u8; 230]).unwrap();
     let mut buf = [0u8; MAX_ENCRYPTED_PAYLOAD];
 
-    let n = body::encode(&out, body::Scheme::Channel, &mut buf).unwrap();
-    assert_eq!(
-        HEADER_LEN + n,
-        LORA_MAX_PAYLOAD - 4,
+    let n = body::encode(&mut out, body::Scheme::Channel, OkToMqtt::Denied, &mut buf).unwrap();
+    assert_eq!(n, 237, "2 portnum + 3 payload framing + 230 + 2 bitfield");
+    assert!(
+        HEADER_LEN + n <= LORA_MAX_PAYLOAD,
         "fits as a channel frame"
     );
 
     assert!(matches!(
-        body::encode(&out, body::Scheme::Direct, &mut buf),
+        body::encode(&mut out, body::Scheme::Direct, OkToMqtt::Denied, &mut buf),
         Err(body::EncodeError::TooLarge { .. })
     ));
-    // Had it not been caught, the frame would have been 16 + 235 + 12 = 263 bytes.
-    assert!(HEADER_LEN + n + 12 > LORA_MAX_PAYLOAD);
+    // Had it not been caught, the frame would have been 16 + 237 + 12 = 265 bytes.
+    assert!(HEADER_LEN + n + PKC_OVERHEAD > LORA_MAX_PAYLOAD);
 }

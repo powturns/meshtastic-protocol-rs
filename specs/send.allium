@@ -80,8 +80,11 @@ entity OutboundMessage {
         terminal: transmitted, rejected
     }
 
-    -- Derived: plaintext Data length that must fit within the size budget.
-    plaintext_length: packet.data.payload_length
+    -- Derived: the plaintext length that must fit within the size budget — the
+    -- *encoded* Data, not the caller's payload. See mesh/Data: the firmware gates on
+    -- the real encoder's output, and the difference is large enough to matter (a
+    -- full-capacity 233-byte payload encodes to 240 and cannot be sent at all).
+    plaintext_length: packet.data.encoded_length
 }
 
 ------------------------------------------------------------
@@ -92,7 +95,7 @@ entity OutboundMessage {
 -- address; encryption uses the channel key (AES-CTR, or cleartext if the key is
 -- zero-length); the header channel-hash is the channel's hash.
 rule ComposeChannelMessage {
-    when: SendToChannel(channel, portnum, payload_length, want_ack, packet_id, hop_limit)
+    when: SendToChannel(channel, portnum, payload_length, encoded_length, want_ack, packet_id, hop_limit)
     requires: channel in local.channels
     requires: hop_limit <= mesh/config.hop_max
     let scheme = if channel.key.is_cleartext: cleartext else: channel_symmetric
@@ -107,13 +110,24 @@ rule ComposeChannelMessage {
                 hop_limit: hop_limit,
                 want_ack: want_ack,
                 channel_hash: channel.hash,
-                data: mesh/Data{ portnum: portnum, payload_length: payload_length }
+                data: mesh/Data{
+                    portnum: portnum,
+                    payload_length: payload_length,
+                    encoded_length: encoded_length,
+                    has_origin_bitfield: true
+                }
             },
             status: queued
         )
     @guidance
-        -- payload_length is the serialized Data length. A zero-length channel key
-        -- means the payload is transmitted cleartext (no AES-CTR step).
+        -- encoded_length is the serialized Data length, which is what the size
+        -- budget is measured against; payload_length is the caller's byte string.
+        -- The origin bitfield MUST be stamped before that length is taken — it costs
+        -- two bytes, and sizing without it measures a message the sender will not
+        -- actually emit.
+        --
+        -- A zero-length channel key means the payload is transmitted cleartext (no
+        -- AES-CTR step).
 }
 
 -- Compose a direct message (DM) to a specific node using PKC. The destination is
@@ -124,7 +138,7 @@ rule ComposeChannelMessage {
 -- vanish with no observable outcome, and the caller could not tell "sent" from
 -- "silently dropped". EncryptOrRejectMessage below produces missing_pkc_key.
 rule ComposeDirectMessage {
-    when: SendDirect(recipient, portnum, payload_length, want_ack, packet_id, hop_limit, extra_nonce)
+    when: SendDirect(recipient, portnum, payload_length, encoded_length, want_ack, packet_id, hop_limit, extra_nonce)
     requires: hop_limit <= mesh/config.hop_max
     requires: not recipient.is_broadcast
     ensures:
@@ -139,7 +153,12 @@ rule ComposeDirectMessage {
                 hop_limit: hop_limit,
                 want_ack: want_ack,
                 channel_hash: mesh/config.pkc_channel_hash,
-                data: mesh/Data{ portnum: portnum, payload_length: payload_length }
+                data: mesh/Data{
+                    portnum: portnum,
+                    payload_length: payload_length,
+                    encoded_length: encoded_length,
+                    has_origin_bitfield: true
+                }
             },
             status: queued
         )
@@ -250,6 +269,13 @@ rule ConfirmTransmit {
 -- The assembled on-air frame never exceeds the LoRa physical maximum. Header
 -- (16) + encrypted payload; channel payloads are length-preserving, PKC adds 12
 -- bytes of overhead.
+--
+-- Note plaintext_length is the *encoded* Data length. An earlier version of this
+-- specification derived it from Data.payload_length, which made this invariant
+-- unsound rather than merely imprecise: it would have judged a 233-byte payload as
+-- 16 + 233 = 249 <= 255 and admitted a frame that is 257 bytes on the air. The
+-- quantity has to be the one the encoder produces, because that is the one the
+-- firmware gates.
 invariant FrameNeverExceedsLoRaMaximum {
     for m in OutboundMessages:
         m.status in {encrypted, scheduled, transmitted} implies
@@ -319,8 +345,8 @@ surface MessageSending {
     facing app: Application
 
     provides:
-        SendToChannel(app, channel, portnum, payload_length, want_ack, packet_id, hop_limit)
-        SendDirect(app, recipient, portnum, payload_length, want_ack, packet_id, hop_limit, extra_nonce)
+        SendToChannel(app, channel, portnum, payload_length, encoded_length, want_ack, packet_id, hop_limit)
+        SendDirect(app, recipient, portnum, payload_length, encoded_length, want_ack, packet_id, hop_limit, extra_nonce)
 
     @guarantee OversizeSendsAreRejected
         -- A send whose assembled frame would exceed 255 bytes is rejected rather

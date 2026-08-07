@@ -68,7 +68,9 @@
 //!   bytes that are sent inside of the Data protobuf (excluding protobuf overhead)".
 //!   So 233 is a container capacity, and 239 is the frame budget the encoded whole
 //!   must satisfy — which is why the firmware sizes the real encoder against 239
-//!   (`Router.cpp:749`) rather than trusting 233.
+//!   (`Router.cpp:825`) rather than trusting 233. In practice a *full* 233-byte
+//!   payload can never be sent: the cheapest legal framing around it is 7 bytes and
+//!   only 6 are available. `meshtastic-wire`'s `body` module asserts that.
 //! * **`MeshPacket.encrypted max_size:256`** (`mesh.options:44`) — an
 //!   over-provisioned buffer, larger than 239 rather than smaller. Upstream's stated
 //!   reason is padding "to encryption block size (16 bytes per block)", which no

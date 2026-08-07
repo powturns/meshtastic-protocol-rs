@@ -101,11 +101,13 @@ impl<'a> Frame<'a> {
             return Err(EncodeError::PayloadTooLong { len });
         }
 
-        // The two `ok_or_else`es below cannot both be reachable — the first implies
-        // `out` holds a header, the second that it holds the payload too — but they
-        // are written as fallible rather than asserted, so a mistake here costs an
-        // error value instead of a device reset. That is the trade CLAUDE.md
-        // *Panics* asks for: no `expect`, even for a bound just checked.
+        // The two `ok_or_else`es below ARE the buffer check — there is no separate
+        // `out.len() < needed` guard above, and both arms are reachable and tested
+        // (`a_buffer_with_no_room_for_the_header_is_rejected` hits the first,
+        // `a_buffer_one_byte_short_is_rejected` the second). Do not "simplify" either
+        // into an `expect`: on target that is a device reset for any caller who
+        // passes a short buffer. Written this way so the bounds check and the error
+        // are the same operation, rather than a check that a later `expect` trusts.
         let needed = self.encoded_len();
         let got = out.len();
         let too_small = || EncodeError::BufferTooSmall { needed, got };
@@ -125,7 +127,14 @@ impl<'a> Frame<'a> {
 // What makes `DecodeError::TooLong` sufficient: a frame within the physical maximum
 // cannot carry an over-budget payload, so `decode` needs no second length check and
 // `Frame::payload` is bounded by construction.
-const _: () = assert!(LORA_MAX_PAYLOAD - HEADER_LEN == MAX_ENCRYPTED_PAYLOAD);
+//
+// Stated against a literal on purpose. The obvious spelling —
+// `LORA_MAX_PAYLOAD - HEADER_LEN == MAX_ENCRYPTED_PAYLOAD` — is a tautology, because
+// that subtraction is precisely how `budget` *defines* `MAX_ENCRYPTED_PAYLOAD`; it
+// would hold whatever either root became, and so could never fire. This form checks
+// the thing the code below actually relies on.
+const _: () = assert!(LORA_MAX_PAYLOAD - HEADER_LEN == 239);
+const _: () = assert!(MAX_ENCRYPTED_PAYLOAD == 239);
 
 #[cfg(test)]
 mod tests {
