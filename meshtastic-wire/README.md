@@ -21,14 +21,58 @@ let received = Frame::decode(&out[..n]).unwrap();
 
 ## What it is and is not
 
-It is the byte boundary and nothing else. The payload is opaque: encryption is
-`meshtastic-crypto`'s (the body of a real frame is a `Data` protobuf that has already
-been encrypted in place), and deciding what to do with a decoded frame — channel
-resolution, trial decryption, dedup, acknowledgement — belongs to the node layer.
+It owns every byte layout in a frame, and nothing else. A frame's payload is an
+encrypted `Data` protobuf, so a whole send is three steps across two crates:
+
+```text
+body::encode  ->  crypto encrypts in place  ->  Frame::encode
+body::decode  <-  crypto decrypts in place  <-  Frame::decode
+```
+
+This crate is the outer two. It does not encrypt, and it holds no state and makes no
+decisions: which channel, which key, whether a frame is for us, whether we have seen it
+before, and when to transmit all belong to the node layer above.
 
 There is no length prefix on the wire, so the payload is however many bytes follow
 the header. A truncated frame is therefore indistinguishable from a short one, which
 is why `Frame::decode` takes the whole received slice rather than a reader.
+
+## The `body` module, and why the size check is not obvious
+
+`body::encode`/`body::decode` handle the `Data` protobuf that becomes the payload,
+using `meshtastic-proto`'s generated type — so there is no second copy of the schema
+here, and the size gate is applied to what the real encoder produces.
+
+That gate is the substance of the module. A `Data` can satisfy every one of its field
+capacities and still be untransmittable, because upstream checks the **encoded** size,
+and the limit depends on which cipher will wrap it:
+
+```cpp
+if (numbytes + MESHTASTIC_HEADER_LENGTH > MAX_LORA_PAYLOAD_LEN)                        // :825
+    return meshtastic_Routing_Error_TOO_LARGE;                                         //  channel: <= 239
+if (numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_PKC_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+    return meshtastic_Routing_Error_TOO_LARGE;                                         // :869 direct: <= 227
+```
+
+Hence `body::Scheme`, which `encode` requires rather than guessing. Worked example:
+`PortNum::PrivateApp` (256 — a two-byte varint) with a full 233-byte payload encodes to
+exactly 239 bytes, the entire channel budget. Setting `want_response` on that body makes
+it untransmittable while every field capacity is still satisfied, and makes it
+untransmittable as a DM 12 bytes sooner. Both cases are pinned by tests.
+
+Two smaller rules the module enforces:
+
+- **Portnum 0 is refused on both sides.** It is the proto3 default, so it is *omitted*
+  from the wire and comes back as `UnknownApp`, which every receiver rejects
+  (`Router.cpp:626`, and condition 3 of the channel loop's acceptance predicate). An
+  error at the call site beats a frame nobody accepts.
+- **`decode` clears its target first.** Protobuf decode merges, so a receive path
+  reusing one `Data` across a trial-decryption loop would otherwise inherit fields from
+  a failed candidate.
+
+Do not cite `signedDataFits` (`Router.cpp:749`) for the budget: that asks whether a body
+would still fit *with a 64-byte XEdDSA signature*, deciding whether to sign a broadcast.
+It reaches the same arithmetic as the channel gate by coincidence.
 
 ## Wire layout
 
@@ -59,7 +103,7 @@ All eight bits are assigned, which the crate asserts at compile time. That is wh
 makes `Flags::from_bits` total and `from_bits`/`to_bits` a bijection — checked
 exhaustively over all 256 values rather than by sampling.
 
-## Four rules that are not in the layout
+## Four more rules that are not in the layout
 
 The layout is the easy half. These are the firmware behaviours a codec has to
 reproduce, each cited at its definition to firmware commit `5cf3463` — the commit
@@ -113,26 +157,38 @@ See that module for the derivation chain and the two firmware `#define`s it root
 
 All additive, all off by default (`default = []`). `debug` adds `Debug`, `Display` and
 `core::error::Error`; `std` implies it; `defmt` adds `defmt::Format`. Each enables the
-matching feature in `meshtastic-crypto`, because these types contain its types — a
-derive here does not compile unless theirs is on too.
+matching feature in `meshtastic-crypto` and `meshtastic-proto`, because these types
+contain theirs — a derive here does not compile unless theirs is on too. Note that
+proto's `debug` is a measured +177% binary size at the first use site, which is why none
+of this is on by default.
 
 ## Status
 
-The codec is complete and tested: exhaustive flags round-trips, a hand-pinned byte
-layout, boundary lengths (empty payload, a 239-byte payload filling a frame exactly,
-one byte over), truncated and over-long input, and a cross-layer round trip through
-`meshtastic-crypto`'s AES-CTR in `tests/layering.rs` — which is the test that would
-actually catch a field-offset error, since the receiver rebuilds the nonce from the
-parsed header.
+Both ends are complete and tested: exhaustive flags round-trips, a hand-pinned byte
+layout, boundary lengths (empty payload, a 239-byte payload filling a frame exactly, one
+byte over), truncated and over-long input, the exact-budget body cases in both schemes,
+and the merge-semantics trap on decode.
+
+`tests/layering.rs` carries the tests worth having, because every layer hands the next
+one a *length* and an off-by-one in any of them survives all three modules' own unit
+tests: a full `Data` → encode → encrypt → frame → decode → decrypt → decode round trip
+under **both** schemes (AES-CTR channel and X25519/AES-CCM direct), plus the case where
+the direct budget is what stops an over-large DM. The channel one is also what would
+catch a field-offset error in the header, since the receiver rebuilds the AES nonce from
+the parsed `from`/`id` rather than being handed them.
 
 Not here yet:
 
-- **`PacketBuilder`** — assembling and encoding the `Data` protobuf (portnum +
-  payload) that becomes the frame body, and enforcing the 239-byte budget against the
-  *encoded* size the way `Router.cpp:749` does rather than against a field capacity.
-  This is the piece `meshtastic-node`'s send path needs next.
 - **Oracle parity.** The layout is pinned by reading the firmware and by a hand-written
   byte vector, not by executing firmware code. Per the repo's own rule — "anything that
   later becomes a byte layout should graduate into the oracle" — `beginSending` is the
   natural case to dump. It is not free: that function reaches into `radioBuffer`, the
   packet pool and global config, so it needs more environment than the crypto cases do.
+- **A borrowed encode path.** `body::encode` takes the generated `Data`, which holds its
+  payload in an owned `heapless::Vec<u8, 233>` — so building one copies the payload, and
+  the struct is a few hundred bytes of transient stack. Deliberate for now: the
+  alternative is a hand-written encoder for a borrowed view, which would duplicate the
+  schema's field numbers and wire types (`dest`, `source`, `request_id`, `reply_id` and
+  `emoji` are `fixed32`, not varint — easy to get wrong). If a profile ever justifies it,
+  write it as a differential test against the generated encoder, the way `BlockCtr` is
+  checked against the software backend.

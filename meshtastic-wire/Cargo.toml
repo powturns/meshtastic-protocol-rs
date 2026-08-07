@@ -25,6 +25,13 @@ defmt = { workspace = true, optional = true }
 # enables.
 meshtastic-crypto = { path = "../meshtastic-crypto", default-features = false }
 
+# For the `Data` body: `body::encode`/`body::decode` name the generated `Data` type,
+# and the size gate has to be applied to what micropb's encoder actually produces —
+# sizing it any other way is the bug that module exists to prevent. Also default
+# features off; `micropb` and `heapless` are reached through this crate's re-exports
+# so only one version of each can be in the graph.
+meshtastic-proto = { path = "../meshtastic-proto", default-features = false }
+
 [dev-dependencies]
 # Self dev-dependency, same trick as meshtastic-crypto: turns on `debug` for the dev
 # graph only, so inline `#[cfg(test)]` modules and `tests/` can `assert_eq!` on these
@@ -45,9 +52,9 @@ default = []
 # Enables the same feature downstream: this crate's types *contain* crypto's
 # (`NodeNum`, `PacketId`, `ChannelHash`), whose `Debug` is gated the same way, so a
 # derive here does not compile unless theirs is on too. Same for `defmt` below.
-debug = ["meshtastic-crypto/debug"]
-std = ["debug", "meshtastic-crypto/std"]
-defmt = ["dep:defmt", "meshtastic-crypto/defmt"]
+debug = ["meshtastic-crypto/debug", "meshtastic-proto/debug"]
+std = ["debug", "meshtastic-crypto/std", "meshtastic-proto/std"]
+defmt = ["dep:defmt", "meshtastic-crypto/defmt", "meshtastic-proto/defmt"]
 
 [lints]
 workspace = true

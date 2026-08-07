@@ -327,15 +327,35 @@ own constant**, not our arithmetic over the 8-byte tag and 4-byte extra-nonce �
 citing that way round, because a firmware change to either component would otherwise
 disagree with us silently.
 
-The limit is enforced against the *real encoder*, not against a field capacity
-(`src/mesh/Router.cpp:749`, in `signedDataFits`):
+The limit is enforced against the *real encoder*, not against a field capacity — and
+**there are two gates, not one**, both in `perhapsEncode` and both applied to `numbytes`
+from `pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p->decoded)`
+(`Router.cpp:788`):
+
+```cpp
+if (numbytes + MESHTASTIC_HEADER_LENGTH > MAX_LORA_PAYLOAD_LEN)                        // :825
+    return meshtastic_Routing_Error_TOO_LARGE;                                         //  channel: <= 239
+
+if (numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_PKC_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+    return meshtastic_Routing_Error_TOO_LARGE;                                         // :869 direct: <= 227
+```
+
+So the bound applies to the whole encoded `Data`, not to its `payload` field alone, and
+**which** bound applies depends on the scheme. The direct gate is the enforcement of the
+227 that claim 11's arithmetic derives; before this pass nothing in this repo cited it.
+
+**Correction to an earlier reading of this claim.** This section previously cited
+`signedDataFits` (`Router.cpp:749`) as "the live gate":
 
 ```cpp
 return sized && encodedSize + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN;
 ```
 
-`encodedSize` comes from `pb_get_encoded_size(&encodedSize, &meshtastic_Data_msg, d)`, so
-the bound applies to the whole encoded `Data`, not to its `payload` field alone.
+That function asks a different question — would this body still fit *with a 64-byte
+XEdDSA signature attached*, which decides whether to sign a broadcast (`:778`). It
+reaches the same arithmetic as the channel gate, so the numbers were never wrong, but it
+is not the check that rejects an over-large packet, and a reader following the citation
+lands in the signing path. Both `perhapsEncode` gates above are the transmit checks.
 
 **The `251` in upstream's own `.options` comment is wrong.** `mesh.options:42` says *"the
 actual limit (because of header bytes) on the size of encrypted payloads is 251 bytes,
@@ -369,8 +389,17 @@ here because it regenerates the committed fixture.
    This is the one that would have shipped as a real interop bug.
 2. **"PKC failure falls through to the channel loop" was too broad** — an authenticated
    ciphertext that fails to parse is terminal (claim 1).
+3. **The frame-budget gate was cited to `signedDataFits`** (`Router.cpp:749`), which is
+   the XEdDSA *signing* gate, not the transmit check (claim 11). Found while implementing
+   `meshtastic-wire`'s `body` module, which needed the gate the sender actually applies;
+   the transmit checks are `:825` (channel) and `:869` (direct). The numbers were right
+   and the attribution was not — and the direct gate, the one that enforces 227, had
+   never been cited at all.
 
-Both were single-sourced summaries. Neither would have been caught by a round-trip test.
+The first two were single-sourced summaries; neither would have been caught by a
+round-trip test. The third stood because a citation that lands on matching arithmetic
+looks correct — which is the failure mode to watch for when re-checking this file: read
+the function, not just the line it points at.
 
 ## Claims that gained detail worth having
 

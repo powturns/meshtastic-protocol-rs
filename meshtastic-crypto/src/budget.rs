@@ -29,13 +29,28 @@
 //!
 //! `MeshPacket.encrypted`'s entry in upstream's `mesh.options` carries the comment
 //! *"the actual limit (because of header bytes) on the size of encrypted payloads is
-//! 251 bytes, but I use 256 here"*. **251 is wrong.** The firmware's own live gate is
+//! 251 bytes, but I use 256 here"*. **251 is wrong.** The firmware's own transmit gate,
+//! in `perhapsEncode`, is
 //!
 //! ```text
-//! encodedSize + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN   // Router.cpp:749
+//! if (numbytes + MESHTASTIC_HEADER_LENGTH > MAX_LORA_PAYLOAD_LEN)   // Router.cpp:825
+//!     return meshtastic_Routing_Error_TOO_LARGE;
 //! ```
 //!
-//! which is `<= 239`, and `255 - 16` is 239 by inspection. The comment is not
+//! which is `<= 239`, and `255 - 16` is 239 by inspection. The direct-message path has
+//! its own, tighter gate twelve bytes further in — `numbytes + MESHTASTIC_HEADER_LENGTH
+//! + MESHTASTIC_PKC_OVERHEAD > MAX_LORA_PAYLOAD_LEN` (`Router.cpp:869`) — which is
+//! where [`MAX_PKC_PLAINTEXT`] is actually enforced. `numbytes` is the output of
+//! `pb_encode_to_bytes`, so both apply to the whole encoded `Data`.
+//!
+//! Do not cite `signedDataFits` (`Router.cpp:749`) for either. It asks a different
+//! question — would this body *still* fit with a 64-byte XEdDSA signature attached,
+//! deciding whether to sign a broadcast — and reaches the same arithmetic for the
+//! channel case by coincidence rather than by being the transmit check. An earlier
+//! version of this module cited it as "the live gate"; the numbers were right and the
+//! attribution was not.
+//!
+//! The comment is not
 //! load-bearing — the 256 next to it is a *buffer capacity*, not a limit — so nothing
 //! upstream is broken by it. It is recorded here because a reader reconciling these
 //! numbers meets it and has to decide which to believe, and the answer is the code.
@@ -108,9 +123,11 @@ pub const PKC_OVERHEAD: usize = 12;
 /// Maximum encrypted payload that fits one LoRa frame, in bytes.
 ///
 /// Derived: [`LORA_MAX_PAYLOAD`] − [`HEADER_LEN`] = 239. This is the bound the
-/// firmware actually enforces, sizing the real protobuf encoder against it
-/// (`encodedSize + MESHTASTIC_HEADER_LENGTH <= MAX_LORA_PAYLOAD_LEN`,
-/// `src/mesh/Router.cpp:749`).
+/// firmware enforces on a channel message, against the output of the real protobuf
+/// encoder rather than any field capacity
+/// (`numbytes + MESHTASTIC_HEADER_LENGTH > MAX_LORA_PAYLOAD_LEN` ⇒ `TOO_LARGE`,
+/// `src/mesh/Router.cpp:825`). `meshtastic-wire`'s `body::Scheme` is where that check
+/// lives on this side.
 pub const MAX_ENCRYPTED_PAYLOAD: usize = LORA_MAX_PAYLOAD - HEADER_LEN;
 
 /// Maximum channel-message plaintext that fits one LoRa frame, in bytes.
@@ -124,7 +141,10 @@ pub const MAX_CHANNEL_PLAINTEXT: usize = MAX_ENCRYPTED_PAYLOAD;
 
 /// Maximum direct-message (PKC) plaintext that fits one LoRa frame, in bytes.
 ///
-/// Derived: [`MAX_ENCRYPTED_PAYLOAD`] − [`PKC_OVERHEAD`] = 227.
+/// Derived: [`MAX_ENCRYPTED_PAYLOAD`] − [`PKC_OVERHEAD`] = 227. Enforced upstream by
+/// the direct path's own gate, which is separate from and tighter than the channel one
+/// (`numbytes + MESHTASTIC_HEADER_LENGTH + MESHTASTIC_PKC_OVERHEAD >
+/// MAX_LORA_PAYLOAD_LEN` ⇒ `TOO_LARGE`, `src/mesh/Router.cpp:869`).
 pub const MAX_PKC_PLAINTEXT: usize = MAX_ENCRYPTED_PAYLOAD - PKC_OVERHEAD;
 
 /// `Data.payload max_size` from upstream's `mesh.options:24`.

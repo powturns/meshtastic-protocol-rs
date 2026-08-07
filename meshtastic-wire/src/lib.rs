@@ -1,9 +1,18 @@
 //! Meshtastic on-air frame codec.
 //!
 //! A frame is a 16-byte [`FrameHeader`] followed immediately by its payload, with no
-//! length prefix and no trailer. This crate is that boundary and nothing else: it
-//! turns bytes into a [`Frame`] and back, and it neither encrypts (that is
-//! `meshtastic-crypto`) nor interprets the payload (that is the node layer).
+//! length prefix and no trailer. The payload is an encrypted `Data` protobuf, so a
+//! whole send is three steps in two crates:
+//!
+//! ```text
+//! body::encode  ->  crypto encrypts in place  ->  Frame::encode
+//! body::decode  <-  crypto decrypts in place  <-  Frame::decode
+//! ```
+//!
+//! This crate owns the two ends of that — every byte layout in a frame — and nothing
+//! else. It does not encrypt (`meshtastic-crypto`), and it holds no state and makes no
+//! decisions: which channel, which key, whether a frame is for us, whether we have
+//! seen it before, and when to transmit all belong to the node layer above.
 //!
 //! ```
 //! use meshtastic_wire::{
@@ -35,14 +44,16 @@
 //! Upstream declares the header as a C struct `memcpy`d into the radio buffer
 //! (`src/mesh/RadioInterface.h:34-54`), so this crate's job is to reproduce that
 //! struct's bytes on a little-endian target and to reproduce the *rules* the
-//! firmware applies around it. Three of those rules are not visible in the layout
-//! and are easy to miss:
+//! firmware applies around it. Four of those rules are not visible in the layout and
+//! are easy to miss:
 //!
 //! * a `hop_start` of zero invalidates `next_hop` and `relay_node`, because the
 //!   sender predates firmware 2.3 — see [`FrameHeader::decode`];
 //! * a node's own suffix is never zero: `0x00` becomes `0xFF` — see [`NodeSuffix`];
 //! * a frame whose `from` is zero is dropped, as a privilege-escalation guard — see
-//!   [`DecodeError::MissingSender`].
+//!   [`DecodeError::MissingSender`];
+//! * the payload's size limit is checked against the *encoded* `Data`, and the limit
+//!   itself depends on which cipher will wrap it — see [`body::Scheme`].
 //!
 //! Each is cited to the pinned firmware commit `5cf3463` at its definition, the
 //! same commit `docs/firmware-behaviour.md` is pinned to.
@@ -50,8 +61,8 @@
 //! # Features
 //!
 //! All additive, all off by default. `debug` adds `Debug`/`Display`/`Error`, `std`
-//! implies it, and `defmt` adds `defmt::Format`. Each turns the matching feature on
-//! in `meshtastic-crypto`, whose types these contain.
+//! implies it, and `defmt` adds `defmt::Format`. Each turns the matching feature on in
+//! `meshtastic-crypto` and `meshtastic-proto`, whose types these contain.
 #![no_std]
 #![deny(unsafe_code)]
 // No `#![warn(missing_docs)]`: `[workspace.lints.rust]` sets it to `deny`, and a
@@ -80,6 +91,7 @@
     )
 )]
 
+pub mod body;
 mod error;
 mod flags;
 mod frame;
@@ -100,6 +112,13 @@ pub use suffix::NodeSuffix;
 /// only need the value types — two copies in the graph would not be the same types,
 /// and the resulting error is opaque.
 pub use meshtastic_crypto;
+
+/// Re-export of the protobuf crate this crate's public API is built against.
+///
+/// [`body::encode`] and [`body::decode`] name the generated `Data` type, so
+/// `meshtastic-proto`'s version — and with it `micropb`'s and `heapless`'s — is part
+/// of this crate's semver. Reach all three through here.
+pub use meshtastic_proto;
 
 /// The value types shared with the crypto layer, re-exported for convenience.
 ///
