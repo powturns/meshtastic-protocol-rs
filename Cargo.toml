@@ -3,7 +3,7 @@
 # newer rustc than `rust-version` below. That pairing is the point — declaring an
 # MSRV without resolver 3 leaves `cargo update` free to break it.
 resolver = "3"
-members = ["meshtastic-proto", "meshtastic-crypto"]
+members = ["meshtastic-proto", "meshtastic-crypto", "meshtastic-wire"]
 
 [workspace.package]
 version = "0.1.0"

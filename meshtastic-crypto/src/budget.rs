@@ -64,14 +64,24 @@
 //! Neither number belongs in this chain. A payload that satisfies 233 can still
 //! violate 239 once `Data` is encoded around it, and that is the check a sender owes.
 //!
-//! # Where this module should end up
+//! # Why this module stays here
 //!
 //! The frame budget is a *wire* concern: it is a function of the header size, and
-//! [`MAX_ENCRYPTED_PAYLOAD`] is not a crypto quantity at all. It lives here because
-//! `meshtastic-wire` does not exist yet and CLAUDE.md is explicit that stateless
-//! tables move later at near-zero cost while state-ownership boundaries do not — so
-//! inventing a crate to hold five integers would be the wrong trade. Move it to
-//! `meshtastic-wire` when that crate lands, and leave re-exports behind.
+//! [`MAX_ENCRYPTED_PAYLOAD`] is not a crypto quantity at all. This module used to say
+//! it should move to `meshtastic-wire` once that crate landed. That crate now exists,
+//! and the move is **not** the right call — the dependency runs the other way.
+//!
+//! `meshtastic-crypto` reads its own numbers: `direct.rs` is written against
+//! [`PKC_OVERHEAD`] to size and bounds-check the PKC path. Crypto is the lower layer,
+//! so it cannot import them from wire, and a crate cannot learn its own ciphertext
+//! overhead from a crate above it. The alternatives are worse: duplicating the chain
+//! recreates exactly the drift this module removed, and a third crate holding five
+//! integers is the "invent a crate for a stateless table" trade CLAUDE.md warns off.
+//!
+//! So the chain stays where its lowest consumer is, and `meshtastic-wire` re-exports
+//! [`HEADER_LEN`], [`LORA_MAX_PAYLOAD`] and [`MAX_ENCRYPTED_PAYLOAD`] at its own root
+//! for callers sizing a buffer. Wire's header codec is written against `HEADER_LEN`
+//! from here, so there is still exactly one definition.
 
 /// LoRa physical-layer maximum payload, in bytes.
 ///

@@ -1,0 +1,53 @@
+[package]
+name = "meshtastic-wire"
+description = "Meshtastic on-air frame codec (16-byte packet header, flags, node-num suffixes)"
+readme = "README.md"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+
+# Not just a convenience. `NodeNum`, `PacketId` and `ChannelHash` are the vocabulary
+# the crypto layer already names in its nonce, and the frame budget
+# (`HEADER_LEN`/`LORA_MAX_PAYLOAD`) is derived there from cited firmware constants.
+# Redefining either here would mean a caller converting between two `NodeNum` types
+# and a second definition of the numbers `budget` exists to keep singular.
+#
+# The cost is near zero: `meshtastic-crypto`'s default feature set is empty, so this
+# links its value types and `const`s and *no* cryptography — the AES/X25519/CCM
+# backends all sit behind its optional `software`/`pkc` features, which nothing here
+# enables.
+meshtastic-crypto = { path = "../meshtastic-crypto", default-features = false }
+
+[dev-dependencies]
+# Self dev-dependency, same trick as meshtastic-crypto: turns on `debug` for the dev
+# graph only, so inline `#[cfg(test)]` modules and `tests/` can `assert_eq!` on these
+# types. Without it every test file would need its own `std`/`debug` gate, and a
+# feature-gated `Debug` would make a bare `cargo test` fail to compile rather than
+# quietly skip — see the crypto crate, where the same shape once left `cargo test`
+# running zero integration tests.
+meshtastic-wire = { path = ".", features = ["debug"] }
+
+# The software AES backend, for the cross-layer round-trip in `tests/layering.rs`.
+# Dev graph only — the shipping build of this crate links no cryptography.
+meshtastic-crypto = { path = "../meshtastic-crypto", features = ["software"] }
+
+[features]
+default = []
+# Derive `Debug` and implement `Display` + `core::error::Error`. Purely additive.
+#
+# Enables the same feature downstream: this crate's types *contain* crypto's
+# (`NodeNum`, `PacketId`, `ChannelHash`), whose `Debug` is gated the same way, so a
+# derive here does not compile unless theirs is on too. Same for `defmt` below.
+debug = ["meshtastic-crypto/debug"]
+std = ["debug", "meshtastic-crypto/std"]
+defmt = ["dep:defmt", "meshtastic-crypto/defmt"]
+
+[lints]
+workspace = true

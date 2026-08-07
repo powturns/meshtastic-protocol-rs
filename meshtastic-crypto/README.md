@@ -224,8 +224,9 @@ Deferred follow-ups, in rough priority order:
   session keys; a `SessionKey` newtype plus `derive_session` would match it.
 - `ChannelCipher::encrypt` copies the key into a fresh `AesKey` per packet; an
   `AesKeyRef<'a>` borrow would keep key bytes off the stack.
-- The four payload bounds in play (239 channel, 227 PKC, 233 `Data`, 256 frame) are
-  derived in three places; they want one budget module to derive from.
 
 Resolved: the cleartext no-op is no longer silent — see *Cleartext channels, and the
-involution* above.
+involution* above. The four payload bounds (239 channel, 227 PKC, 233 `Data`, 256
+frame) now derive from one place, `src/budget.rs`, which also records why the two
+protobuf capacities are a different kind of quantity — and why the module stays in
+this crate rather than moving to `meshtastic-wire`.

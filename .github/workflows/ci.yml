@@ -106,6 +106,16 @@ jobs:
           cargo build -p meshtastic-proto --target ${{ matrix.target }} \
             --no-default-features --features defmt
 
+      # Same reasoning as proto: meshtastic-wire has no `software` feature. Its
+      # `defmt` build is the one worth having, because enabling it here also enables
+      # `meshtastic-crypto/defmt` — a mismatch between the two would only show up on
+      # a target build.
+      - name: Build meshtastic-wire
+        run: |
+          cargo build -p meshtastic-wire --target ${{ matrix.target }} --no-default-features
+          cargo build -p meshtastic-wire --target ${{ matrix.target }} \
+            --no-default-features --features defmt
+
   docs:
     name: rustdoc
     runs-on: ubuntu-latest
