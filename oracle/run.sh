@@ -8,13 +8,18 @@
 # Usage:
 #   MESHTASTIC_FIRMWARE=/path/to/firmware oracle/run.sh
 #
-# Two dependencies are fetched rather than assumed, because both must match what the
+# Three dependencies are fetched rather than assumed, because each must match what the
 # firmware actually builds against:
 #   * meshtastic/Crypto at the commit the firmware pins in its variant ini files. This
 #     provides AES, CTR, Curve25519, SHA-256 and XEdDSA. Using any other version would
 #     make the reference values something no firmware produces.
 #   * nanopb, whose pb.h version must satisfy the generated protobuf headers' own
 #     PB_PROTO_HEADER_VERSION check.
+#   * Erriez/ErriezCRC32 at the tag pinned in platformio.ini, which provides the
+#     crc32Buffer() that NodeDB derives a NodeNum from. Which of the many CRC-32
+#     parameterisations that function implements is precisely the thing this cannot
+#     assume: a port that picked the wrong one would interoperate with itself and with
+#     no real hardware.
 set -euo pipefail
 
 FIRMWARE="${MESHTASTIC_FIRMWARE:-/home/dustin/code/github.com/meshtastic/firmware}"
@@ -42,8 +47,17 @@ if [[ -z "$crypto_commit" ]]; then
 	echo "error: could not find the pinned meshtastic/Crypto commit in $FIRMWARE/variants" >&2
 	exit 1
 fi
+# Likewise for the CRC-32 library, read out of the firmware's own lib_deps.
+crc32_tag=$(grep -oE 'github\.com/Erriez/ErriezCRC32/archive/refs/tags/[^/]+\.zip' \
+	"$FIRMWARE/platformio.ini" 2>/dev/null | sed -E 's#.*/tags/(.+)\.zip#\1#' | sort -u | head -1)
+if [[ -z "$crc32_tag" ]]; then
+	echo "error: could not find the pinned Erriez/ErriezCRC32 tag in $FIRMWARE/platformio.ini" >&2
+	exit 1
+fi
+
 echo "firmware:      $firmware_describe ($firmware_commit)"
 echo "Crypto pinned: $crypto_commit"
+echo "CRC32 pinned:  $crc32_tag"
 
 mkdir -p "$CACHE"
 
@@ -56,6 +70,14 @@ git -C "$CACHE/Crypto" checkout -q "$crypto_commit"
 if [[ ! -d "$CACHE/nanopb/.git" ]]; then
 	git clone -q --depth 1 https://github.com/nanopb/nanopb.git "$CACHE/nanopb"
 fi
+
+if [[ ! -d "$CACHE/ErriezCRC32/.git" ]]; then
+	git clone -q https://github.com/Erriez/ErriezCRC32.git "$CACHE/ErriezCRC32"
+fi
+# Tolerated: an already-cached checkout has the tag, so a fetch failure is only fatal
+# when the pin moved — in which case the checkout below fails loudly anyway.
+git -C "$CACHE/ErriezCRC32" fetch -q --tags origin 2>/dev/null || true
+git -C "$CACHE/ErriezCRC32" checkout -q "$crc32_tag"
 
 want_pb_version=$(sed -nE 's/.*PB_PROTO_HEADER_VERSION != ([0-9]+).*/\1/p' \
 	"$FIRMWARE/src/mesh/generated/meshtastic/mesh.pb.h" | head -1)
@@ -75,6 +97,7 @@ inc=(
 	-I oracle/stubs
 	-I "$CACHE/nanopb"
 	-I "$CACHE/Crypto"
+	-I "$CACHE/ErriezCRC32/src"
 	-I "$FIRMWARE/src"
 	-I "$FIRMWARE/src/mesh"
 	-I "$FIRMWARE/src/mesh/generated"
@@ -97,6 +120,12 @@ compile "$FIRMWARE/src/meshUtils.cpp" "$tmp/meshUtils.o"
 compile "$FIRMWARE/src/concurrency/Lock.cpp" "$tmp/Lock.o"
 compile "$FIRMWARE/src/concurrency/LockGuard.cpp" "$tmp/LockGuard.o"
 
+# The CRC-32 behind NodeDB's NodeNum derivation, from the pinned library rather than
+# from any implementation this harness could supply. The library ships C, not C++; it
+# is fed to the same C++ compile because its header's `extern "C"` guard is what gives
+# both the definition here and the call in generate.cpp the same linkage.
+compile "$CACHE/ErriezCRC32/src/ErriezCRC32.c" "$tmp/ErriezCRC32.o"
+
 compile oracle/glue.cpp "$tmp/glue.o"
 compile oracle/generate.cpp "$tmp/generate.o"
 
@@ -110,6 +139,7 @@ mkdir -p "$(dirname "$OUT")"
 	echo "# firmware:        $firmware_describe"
 	echo "# firmware commit: $firmware_commit"
 	echo "# Crypto commit:   $crypto_commit"
+	echo "# ErriezCRC32:     $crc32_tag"
 	"$tmp/generate"
 } >"$OUT"
 

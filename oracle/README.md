@@ -48,7 +48,7 @@ or the firmware is bumped. A regeneration against an unchanged firmware must pro
 byte-identical fixtures; if it does not, something in the harness is non-deterministic
 and that is a bug in the oracle, not a finding about the port.
 
-`run.sh` fetches two dependencies into a cache directory (`ORACLE_CACHE`, default
+`run.sh` fetches three dependencies into a cache directory (`ORACLE_CACHE`, default
 under `$TMPDIR`):
 
 - **`meshtastic/Crypto`** at the commit the firmware pins. The commit is *read out of
@@ -58,6 +58,13 @@ under `$TMPDIR`):
   Curve25519, SHA-256 and XEdDSA.
 - **nanopb**, whose `pb.h` must satisfy the generated protobuf headers' own
   `PB_PROTO_HEADER_VERSION` check. `run.sh` verifies that and fails loudly otherwise.
+- **`Erriez/ErriezCRC32`** at the tag the firmware pins in `platformio.ini` — again
+  read out of upstream rather than chosen here. It supplies `crc32Buffer`, which is
+  what `NodeDB::createNewIdentity()` derives a node's own `NodeNum` from. "CRC-32" is a
+  family, not an algorithm: init value, polynomial, reflection and final-xor all vary
+  between members, every member is internally consistent, and a port that picked the
+  wrong one would interoperate with itself and with nothing else. Executing the
+  library the firmware links is the only thing that settles which member it is.
 
 ## What is real and what is scaffolding
 

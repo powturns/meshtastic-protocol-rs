@@ -5,9 +5,20 @@
 //! redacted — so key bytes are neither scattered across the stack nor leaked
 //! through logs.
 
+use crc::{CRC_32_ISO_HDLC, Crc, NoTable};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::KeyError;
+
+/// The CRC-32 a node's own address is derived with — see [`PublicKey::node_num`].
+///
+/// `NoTable` (bitwise) rather than the crate's default `Table<1>`, for two reasons.
+/// The table is a `[u32; 256]` held *in the value*, so it would cost 1 KiB of flash to
+/// save roughly 200 loop iterations on a computation that happens once per identity,
+/// at first boot. And a table selected per-target would mean the host test suite
+/// exercised a different implementation than the firmware ships, which is exactly what
+/// the parity fixture exists to rule out.
+const NODE_NUM_CRC: Crc<u32, NoTable> = Crc::<u32, NoTable>::new(&CRC_32_ISO_HDLC);
 
 /// A Meshtastic node address (`NodeNum` on the wire).
 ///
@@ -121,6 +132,31 @@ impl PublicKey {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// The [`NodeNum`] a Meshtastic 2.8+ node derives from this public key.
+    ///
+    /// Firmware 2.8 stopped deriving a node's address from its MAC and derives it
+    /// from its identity instead: `NodeDB::createNewIdentity()` sets
+    /// `my_node_num = crc32Buffer(config.security.public_key.bytes, size)`
+    /// (`src/mesh/NodeDB.cpp:3934`; the `MESHTASTIC_EXCLUDE_PKI_KEYGEN` build does the
+    /// same inline at `:451`). The CRC is `CRC_32_ISO_HDLC`, which is not inferred —
+    /// `tests/oracle_parity.rs` checks these values against the pinned ErriezCRC32 the
+    /// firmware links.
+    ///
+    /// This is the *derivation* only, and it is total: a `PublicKey` is always 32
+    /// validated, non-zero bytes, so the length the firmware passes alongside the
+    /// buffer has nothing to vary. A node with no keypair at all — where the firmware
+    /// would hash a zero-length buffer and land on the uninitialized address `0` —
+    /// cannot be represented here.
+    ///
+    /// What this deliberately does *not* do is manage identity. Minting a keypair,
+    /// noticing the derived address changed, evicting the stale self-entry, and the
+    /// rule that a degraded boot freezes the old address rather than re-deriving one
+    /// (`NodeDB.cpp:441`) are all stateful policy, and belong to the node layer.
+    #[must_use]
+    pub fn node_num(&self) -> NodeNum {
+        NodeNum(NODE_NUM_CRC.checksum(&self.0))
     }
 }
 

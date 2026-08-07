@@ -15,6 +15,8 @@
 #include "mesh/CryptoEngine.cpp"
 #include "mesh/aes-ccm.h"
 
+#include "ErriezCRC32.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -95,11 +97,40 @@ void emit_ccm(Probe &probe, const char *name, const uint8_t key[32], uint32_t fr
 	printf("\n");
 }
 
+/// The NodeNum a 2.8 node derives from its own public key.
+///
+/// Calls `crc32Buffer` out of Erriez/ErriezCRC32 at the tag the firmware pins, which
+/// is the function `NodeDB::createNewIdentity()` itself calls
+/// (`src/mesh/NodeDB.cpp:3934`, and again at `:451` on the no-keygen path).
+///
+/// Calling `createNewIdentity()` for real is not on offer: it wants the whole NodeDB,
+/// a filesystem and the config globals. So only the one-line composition — node num =
+/// crc32 over the 32 public-key bytes — is transcribed, and the half that is executed
+/// is the half a port would actually get wrong. There are dozens of CRC-32
+/// parameterisations and the difference between them is invisible to a round-trip
+/// test; which one this library implements is what these rows settle.
+void emit_nodenum(const char *name, const uint8_t pubkey[32])
+{
+	printf("nodenum\t%s\t", name);
+	put_hex(pubkey, 32);
+	printf("\t%08x\n", crc32Buffer(pubkey, 32));
+}
+
 const uint8_t KEY128[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
 			    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
 const uint8_t KEY256[32] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
 			    0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a,
 			    0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0};
+
+// X25519 public keys for the NodeNum corpus. The first two are the RFC 7748 test
+// vectors, so the rows are realistic keys rather than patterns; the rest are chosen to
+// separate CRC parameterisations that agree on dense input.
+const uint8_t ALICE_PUB[32] = {0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d,
+			       0xdc, 0xb4, 0x3e, 0xf7, 0x5a, 0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38,
+			       0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a};
+const uint8_t BOB_PUB[32] = {0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd3, 0x5b, 0x61,
+			     0xc2, 0xec, 0xe4, 0x35, 0x37, 0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78,
+			     0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14, 0x6f, 0x88, 0x2b, 0x4f};
 
 } // namespace
 
@@ -109,6 +140,7 @@ int main()
 	printf("# nonce\tname\tfrom\tpacket_id\textra_nonce\tnonce16\n");
 	printf("# ctr\tname\tkey\tfrom\tpacket_id\tplaintext\tciphertext\n");
 	printf("# ccm\tname\tkey\tfrom\tpacket_id\textra_nonce\tplaintext\tciphertext\ttag\n");
+	printf("# nodenum\tname\tpublic_key\tnode_num\n");
 
 	Probe probe;
 
@@ -152,6 +184,29 @@ int main()
 	emit_ccm(probe, "ccm_block", KEY256, 0xAABBCCDD, 0x12345678, 0x0BADF00D, block_aligned,
 		 sizeof(block_aligned));
 	emit_ccm(probe, "ccm_max", KEY256, 0x00000001, 0x00000002, 0xFFFFFFFF, long_msg, 227);
+
+	// --- NodeNum derived from the public key (2.8) -------------------------------
+	// The corpus is chosen to pin the CRC's *parameterisation*, not just its output:
+	// a single set bit at byte 0 separates a reflected CRC from a non-reflected one,
+	// and an all-ones key separates the 0xFFFFFFFF init and final-xor from a zero
+	// one. Two dense real keys would agree under several of those variants.
+	uint8_t single_bit[32] = {0};
+	single_bit[0] = 0x01;
+	uint8_t high_bit[32] = {0};
+	high_bit[31] = 0x80;
+	uint8_t all_ones[32];
+	memset(all_ones, 0xFF, sizeof(all_ones));
+	uint8_t ramp[32];
+	for (size_t i = 0; i < sizeof(ramp); i++) {
+		ramp[i] = (uint8_t)i;
+	}
+
+	emit_nodenum("rfc7748_alice", ALICE_PUB);
+	emit_nodenum("rfc7748_bob", BOB_PUB);
+	emit_nodenum("single_bit", single_bit);
+	emit_nodenum("high_bit", high_bit);
+	emit_nodenum("all_ones", all_ones);
+	emit_nodenum("ramp", ramp);
 
 	return 0;
 }

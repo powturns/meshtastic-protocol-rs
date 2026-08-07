@@ -21,11 +21,17 @@
 //!   big-endian block counter. Only a payload longer than 16 blocks distinguishes that
 //!   from little-endian, which is why the corpus includes a 239-byte case.
 //! * **CCM's 13-byte nonce.** The 16-byte block is truncated, not used whole.
+//! * **Which CRC-32 derives a NodeNum.** 2.8 addresses a node by
+//!   `crc32(public_key)`, and "CRC-32" names a family — init, polynomial, reflection
+//!   and final-xor all vary between members. Every member is self-consistent, so a
+//!   port that picked the wrong one would agree with itself and be unreachable from
+//!   real hardware.
 
 #![cfg(feature = "software")]
 
 use meshtastic_crypto::{
-    AeadBackend, ChannelCipher, ChannelCipherBackend, NodeNum, PacketId, SoftwareCrypto, expand_psk,
+    AeadBackend, ChannelCipher, ChannelCipherBackend, NodeNum, PacketId, PublicKey, SoftwareCrypto,
+    expand_psk,
 };
 
 const FIXTURE: &str = include_str!("fixtures/oracle_parity.txt");
@@ -203,6 +209,50 @@ fn pkc_nonce_via_public_api(packet_id: u32, sender: u32, extra_nonce: u32) -> [u
     let mut nonce = [0u8; 13];
     nonce.copy_from_slice(&block[0..13]);
     nonce
+}
+
+/// The node's own address, derived from its public key the way 2.8 derives it.
+///
+/// The fixture values come from `crc32Buffer` in the Erriez/ErriezCRC32 release the
+/// firmware pins in `platformio.ini` — the function `NodeDB::createNewIdentity()`
+/// calls. Nothing here reads that library's polynomial or init constant; the only
+/// claim under test is that our `CRC_32_ISO_HDLC` produces the same 32-bit address the
+/// firmware would.
+#[test]
+fn node_num_matches_firmware() {
+    let cases = rows("nodenum");
+    assert!(!cases.is_empty(), "fixture has no nodenum cases");
+
+    for f in &cases {
+        let [_, name, public_key, expected] = f.as_slice() else {
+            panic!("malformed nodenum row: {f:?}");
+        };
+        let bytes: [u8; 32] = unhex(public_key).try_into().expect("32-byte public key");
+        let key = PublicKey::try_from(bytes).expect("fixture key is a valid public key");
+        let expected = NodeNum(u32::from_str_radix(expected, 16).expect("hex node num"));
+
+        assert_eq!(
+            key.node_num(),
+            expected,
+            "case {name}: derived NodeNum diverges from the firmware"
+        );
+    }
+}
+
+/// Distinct keys must give distinct addresses across the corpus.
+///
+/// Not a property of CRC-32 in general — it is a 32-bit digest and collides — but a
+/// check that the corpus above is actually discriminating. A stubbed `node_num` that
+/// returned a constant would pass every individual row only if the fixture were
+/// regenerated against it; this fails outright.
+#[test]
+fn fixture_node_nums_are_distinct() {
+    let cases = rows("nodenum");
+    let mut nums: Vec<&str> = cases.iter().map(|f| f[3]).collect();
+    nums.sort_unstable();
+    let before = nums.len();
+    nums.dedup();
+    assert_eq!(before, nums.len(), "corpus has two keys with one NodeNum");
 }
 
 /// A wrong-key CTR decrypt must still be length-preserving and must not match — a

@@ -179,6 +179,28 @@ major as `x25519-dalek`'s. Depend on the re-export: a second copy of `rand_core`
 the graph would not satisfy the `CryptoRng` bound, and the resulting error is
 opaque.
 
+## A node's address comes from its key
+
+Firmware 2.8 stopped addressing a node by its MAC: `NodeDB::createNewIdentity()`
+sets `my_node_num = crc32Buffer(public_key)`, so a node's `NodeNum` *is* a digest of
+its identity. `PublicKey::node_num()` is that derivation, and nothing more — it is a
+pure function, so it lives beside the two types it maps between rather than in a
+layer that owns state.
+
+Identity *management* is not here and is not a crypto concern: minting a keypair,
+noticing the derived address changed, evicting the stale self-entry, and the rule
+that a degraded boot freezes the old address rather than re-deriving one all belong
+to the node layer.
+
+"CRC-32" names a family whose members differ in init value, polynomial, reflection
+and final-xor, so which one the firmware uses is pinned by the oracle rather than
+read off a header: `tests/oracle_parity.rs` compares our `CRC_32_ISO_HDLC` against
+values dumped from the `ErriezCRC32` release `platformio.ini` pins. The
+implementation is the bitwise `NoTable` variant on host and target alike — the
+256-entry table would cost 1 KiB of flash to speed up a computation that happens
+once per identity, and a per-target choice would mean the test suite exercised code
+the firmware never runs.
+
 ## Testing
 
 ```sh
