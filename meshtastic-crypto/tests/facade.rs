@@ -231,6 +231,15 @@ fn zero_shared_secret_is_rejected_however_it_arises() {
         ) -> Result<[u8; 32], Self::Error> {
             Ok([0u8; 32])
         }
+
+        /// Not exercised here — this double exists to force a zero *shared secret*,
+        /// and the composed cipher never derives its own public key.
+        fn public_from_private(
+            &self,
+            secret: &PrivateKey,
+        ) -> Result<PublicKey, meshtastic_crypto::DeriveError<Self::Error>> {
+            SoftwareCrypto::new().public_from_private(secret)
+        }
     }
 
     let cipher = DirectCipher::new(ComposedPkc::new(

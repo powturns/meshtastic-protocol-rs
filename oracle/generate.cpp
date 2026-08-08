@@ -116,6 +116,33 @@ void emit_nodenum(const char *name, const uint8_t pubkey[32])
 	printf("\t%08x\n", crc32Buffer(pubkey, 32));
 }
 
+/// The public key the firmware derives from a stored private key.
+///
+/// Calls `CryptoEngine::regeneratePublicKey` — the genuine firmware method, reached
+/// through the same subclass — which is what a node runs on every boot to recover its
+/// own identity from config. It reports failure by returning false and zeroing the
+/// output, so both are emitted: a row with `ok=0` is upstream refusing, not the
+/// harness giving up.
+///
+/// The corpus deliberately mixes clamped and unclamped private keys. `Curve25519::dh1`
+/// clamps *before* deriving, so every secret a real device has stored is clamped, but
+/// `regeneratePublicKey` calls `eval` without clamping on the way back. That asymmetry
+/// is invisible until you feed it an unclamped key, and it is the one place the port
+/// knowingly diverges — so it is pinned rather than described.
+void emit_pubkey(Probe &probe, const char *name, const uint8_t privkey[32])
+{
+	uint8_t priv_copy[32];
+	memcpy(priv_copy, privkey, 32);
+	uint8_t pub[32] = {0};
+	bool ok = probe.regeneratePublicKey(pub, priv_copy);
+
+	printf("pubkey\t%s\t", name);
+	put_hex(privkey, 32);
+	printf("\t%d\t", ok ? 1 : 0);
+	put_hex(pub, 32);
+	printf("\n");
+}
+
 const uint8_t KEY128[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
 			    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
 const uint8_t KEY256[32] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
@@ -132,6 +159,26 @@ const uint8_t BOB_PUB[32] = {0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd
 			     0xc2, 0xec, 0xe4, 0x35, 0x37, 0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78,
 			     0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14, 0x6f, 0x88, 0x2b, 0x4f};
 
+// The matching private keys, as RFC 7748 prints them — i.e. *not* clamped; the
+// specification applies the mask at use. And the same two with the mask already
+// applied, which is the form `dh1` would have stored. Both forms are corpus data, not
+// something the harness computes: emitting a value the harness derived is exactly what
+// this file must not do.
+const uint8_t ALICE_PRIV_RAW[32] = {0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1,
+				    0x72, 0x51, 0xb2, 0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0,
+				    0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a};
+const uint8_t ALICE_PRIV_CLAMPED[32] = {0x70, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16,
+					0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87,
+					0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9,
+					0x2c, 0x6a};
+const uint8_t BOB_PRIV_RAW[32] = {0x5d, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1, 0x7f,
+				  0x8b, 0x83, 0x80, 0x0e, 0xe6, 0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18,
+				  0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88, 0xe0, 0xeb};
+const uint8_t BOB_PRIV_CLAMPED[32] = {0x58, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1,
+				      0x7f, 0x8b, 0x83, 0x80, 0x0e, 0xe6, 0x6f, 0x3b, 0xb1, 0x29,
+				      0x26, 0x18, 0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88,
+				      0xe0, 0x6b};
+
 } // namespace
 
 int main()
@@ -141,6 +188,7 @@ int main()
 	printf("# ctr\tname\tkey\tfrom\tpacket_id\tplaintext\tciphertext\n");
 	printf("# ccm\tname\tkey\tfrom\tpacket_id\textra_nonce\tplaintext\tciphertext\ttag\n");
 	printf("# nodenum\tname\tpublic_key\tnode_num\n");
+	printf("# pubkey\tname\tprivate_key\tok\tpublic_key\n");
 
 	Probe probe;
 
@@ -207,6 +255,19 @@ int main()
 	emit_nodenum("high_bit", high_bit);
 	emit_nodenum("all_ones", all_ones);
 	emit_nodenum("ramp", ramp);
+
+	// --- Public key derived from a stored private key -----------------------------
+	// The clamped rows are what a real device stores, and must agree with the port.
+	// The raw rows are the same secrets unclamped: upstream derives a *different*
+	// public key from them, and therefore a different NodeNum for the same device.
+	uint8_t blank[32] = {0};
+
+	emit_pubkey(probe, "alice_clamped", ALICE_PRIV_CLAMPED);
+	emit_pubkey(probe, "bob_clamped", BOB_PRIV_CLAMPED);
+	emit_pubkey(probe, "alice_raw", ALICE_PRIV_RAW);
+	emit_pubkey(probe, "bob_raw", BOB_PRIV_RAW);
+	// An absent keypair. Upstream refuses rather than deriving from zero.
+	emit_pubkey(probe, "blank", blank);
 
 	return 0;
 }

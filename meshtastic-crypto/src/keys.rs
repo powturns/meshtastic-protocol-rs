@@ -158,6 +158,21 @@ impl PublicKey {
     pub fn node_num(&self) -> NodeNum {
         NodeNum(NODE_NUM_CRC.checksum(&self.0))
     }
+
+    /// Wraps bytes that are a valid curve point *by construction*.
+    ///
+    /// Crate-internal on purpose. The only caller is a backend's base-point
+    /// multiplication, where a clamped scalar guarantees a non-identity result, so
+    /// the check `TryFrom` performs would be dead. Every path that takes bytes from
+    /// outside — a peer key off the mesh, a config blob, a key store — still goes
+    /// through `TryFrom`.
+    ///
+    /// Gated with the software backend because that backend is its only caller; a
+    /// build with `rng` but no curve arithmetic has nothing that can derive a point.
+    #[cfg(feature = "pkc")]
+    pub(crate) const fn from_derived(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
 }
 
 impl TryFrom<[u8; 32]> for PublicKey {
@@ -222,6 +237,47 @@ impl PrivateKey {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl PrivateKey {
+    /// Whether this is the all-zero placeholder rather than a real secret.
+    ///
+    /// Stored config represents "no keypair yet" as 32 zero bytes, so this is a
+    /// distinguishable state rather than an unlikely key. The firmware guards on it
+    /// before deriving (`CryptoEngine.cpp:70`); so does
+    /// [`KeyAgreement::public_from_private`](crate::KeyAgreement::public_from_private).
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        self.0.iter().all(|&b| b == 0)
+    }
+}
+
+#[cfg(feature = "rng")]
+impl PrivateKey {
+    /// Draws a fresh X25519 secret from a caller-provided cryptographic RNG,
+    /// **clamped** — the low three bits cleared, bit 255 cleared, bit 254 set.
+    ///
+    /// The clamping is not cosmetic and not merely RFC 7748 hygiene. `Curve25519::dh1`
+    /// clamps before it derives and stores the clamped value, so every secret a real
+    /// device has ever written to config is clamped; but `regeneratePublicKey` reads
+    /// one back through `eval`, which does *not* clamp. A key generated unclamped here
+    /// would therefore derive one public key under this crate and a different one
+    /// under the firmware — and since a node's address is a digest of its public key,
+    /// the same device would change identity on being moved between the two stacks.
+    ///
+    /// The bound is [`rand_core::CryptoRng`], so a non-cryptographic generator does not
+    /// type-check. On target, pass the HAL's TRNG.
+    ///
+    /// `dh1`'s retry-on-weak-result loop is deliberately not reproduced: a clamped
+    /// scalar cannot produce a weak point, so the loop never takes its second
+    /// iteration. See the argument on the software backend's `public_from_private`.
+    pub fn random<R: rand_core::CryptoRng>(rng: &mut R) -> Self {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        bytes[0] &= 0xF8;
+        bytes[31] = (bytes[31] & 0x7F) | 0x40;
+        Self(bytes)
     }
 }
 

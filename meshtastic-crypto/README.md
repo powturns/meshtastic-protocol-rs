@@ -187,10 +187,36 @@ its identity. `PublicKey::node_num()` is that derivation, and nothing more — i
 pure function, so it lives beside the two types it maps between rather than in a
 layer that owns state.
 
-Identity *management* is not here and is not a crypto concern: minting a keypair,
-noticing the derived address changed, evicting the stale self-entry, and the rule
-that a degraded boot freezes the old address rather than re-deriving one all belong
-to the node layer.
+The two primitives underneath it are here too, because they are curve arithmetic:
+`KeyAgreement::public_from_private` (base-point multiplication, upstream's
+`regeneratePublicKey`) and `generate_keypair` (upstream's `dh1`, with the RNG
+injected). Identity *management* is not: deciding **whether** to mint, noticing the
+derived address changed, evicting the stale self-entry, and the rule that a degraded
+boot freezes the old address rather than re-deriving one are all stateful policy over
+config this crate does not model, and belong to the node layer.
+
+### Clamping is load-bearing, and the port diverges on purpose
+
+`PrivateKey::random` clamps (low three bits clear, bit 255 clear, bit 254 set), and
+`public_from_private` clamps again on use. That is not just RFC 7748 hygiene. Upstream
+is asymmetric: `Curve25519::dh1` clamps *before* deriving and stores the clamped value,
+but `regeneratePublicKey` reads a stored secret back through an `eval` that does **not**
+clamp (`CryptoEngine.cpp:71`). So:
+
+- For any secret a real device generated — always clamped — we agree with the firmware
+  byte for byte.
+- For an unclamped secret, such as one injected through the admin "provide private key"
+  path, upstream derives a *different* public key than RFC 7748 says that secret has,
+  and therefore a different `NodeNum`. We derive the RFC one.
+
+Both halves are pinned in `tests/oracle_parity.rs` rather than described: the corpus
+carries the RFC 7748 secrets in raw and clamped form, and the clamped rows assert
+equality while the raw rows assert the divergence. `dh1`'s retry-on-weak-point loop is
+not reproduced — a clamped scalar cannot produce a weak point (`s ≡ 0 mod 8` and
+`2^254 ≤ s < 2^255`, while the only multiples of the odd group order in that range are
+`4L`…`7L`, none of which is a multiple of 8), so the loop never takes a second
+iteration, and an unbounded retry in library code is a bad trade on a device that
+cannot survive a hang.
 
 "CRC-32" names a family whose members differ in init value, polynomial, reflection
 and final-xor, so which one the firmware uses is pinned by the oracle rather than

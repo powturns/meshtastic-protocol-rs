@@ -67,6 +67,8 @@ pub mod budget;
 mod channel;
 mod direct;
 mod error;
+#[cfg(feature = "rng")]
+mod keypair;
 mod keys;
 mod nonce;
 pub mod pkc;
@@ -80,8 +82,11 @@ pub use channel::{ChannelCipher, EncryptOutcome, channel_hash, expand_psk};
 pub use direct::SoftwareDirectCipher;
 pub use direct::{DirectCipher, DirectResult};
 pub use error::{
-    AeadError, ChannelError, DirectError, DirectErrorKind, KeyError, PayloadTooLong, PkcError,
+    AeadError, ChannelError, DeriveError, DirectError, DirectErrorKind, KeyError, PayloadTooLong,
+    PkcError,
 };
+#[cfg(feature = "rng")]
+pub use keypair::generate_keypair;
 pub use keys::{
     AesKey, ChannelHash, ChannelKey, Cleartext, ExtraNonce, NodeNum, PacketId, PrivateKey,
     PublicKey,
@@ -94,7 +99,8 @@ pub use software::SoftwareCrypto;
 
 /// Re-export of the `rand_core` version this crate's public API is built against.
 ///
-/// [`ExtraNonce::random`] takes a `rand_core::CryptoRng`, so its major version is
+/// [`ExtraNonce::random`] and [`generate_keypair`] take a `rand_core::CryptoRng`, so
+/// its major version is
 /// part of this crate's semver. Depend on `meshtastic_crypto::rand_core` rather
 /// than declaring `rand_core` separately: a second copy in the graph would not
 /// satisfy the bound, and the resulting error is opaque.

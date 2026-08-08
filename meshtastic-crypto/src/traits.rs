@@ -6,9 +6,11 @@
 //! associated type — no shared supertrait, no bound, no dependency on
 //! `embedded-hal`/`embedded-io`, so the API stays ergonomic for host callers too.
 //!
-//! Every method returns the backend's bare `Error`, with one deliberate
-//! exception: [`AeadBackend::ccm_decrypt`] returns [`AeadError`], because
-//! tag-verification failure is a protocol outcome rather than a backend fault.
+//! Every method returns the backend's bare `Error`, with two deliberate
+//! exceptions: [`AeadBackend::ccm_decrypt`] returns [`AeadError`], because
+//! tag-verification failure is a protocol outcome rather than a backend fault, and
+//! [`KeyAgreement::public_from_private`] returns [`DeriveError`] for the same
+//! reason — an absent (all-zero) secret is a property of the input.
 //! Modelling it there (and low-order-key rejection in [`crate::DirectCipher`])
 //! is what lets a pure-software backend set every `Error` to
 //! [`core::convert::Infallible`].
@@ -20,7 +22,7 @@
 //! The channel path needs only [`ChannelCipherBackend`], which is already a single
 //! parameter, so it has no such wrapper.
 
-use crate::error::AeadError;
+use crate::error::{AeadError, DeriveError};
 use crate::keys::{AesKey, PrivateKey, PublicKey};
 
 /// Channel (group) path: AES-CTR keystream applied in place.
@@ -93,6 +95,32 @@ pub trait KeyAgreement {
         our_private: &PrivateKey,
         their_public: &PublicKey,
     ) -> Result<[u8; 32], Self::Error>;
+
+    /// Derives the public key belonging to `secret` — X25519 base-point
+    /// multiplication, the operation behind the firmware's
+    /// `CryptoEngine::regeneratePublicKey`.
+    ///
+    /// A node's address is a digest of its public key
+    /// ([`PublicKey::node_num`](crate::PublicKey::node_num)), so this is how a node
+    /// that has only its stored secret recovers its own identity.
+    ///
+    /// **Implementors must clamp** the scalar (`s[0] &= 0xF8;
+    /// s[31] = (s[31] & 0x7F) | 0x40`) before multiplying, as RFC 7748 requires. The
+    /// firmware stores only clamped secrets — `Curve25519::dh1` clamps before
+    /// generating — but its `eval` does not clamp on the way back out, so an
+    /// unclamped secret is one of the few places our port deliberately diverges.
+    /// `tests/oracle_parity.rs` pins both halves of that. Implementors must also
+    /// never return an all-zero point; with a clamped scalar that is unreachable
+    /// (see the argument in the software backend).
+    ///
+    /// # Errors
+    /// [`DeriveError::BlankPrivateKey`] if `secret` is all zeros, which is how an
+    /// absent keypair is represented rather than a usable one;
+    /// [`DeriveError::Backend`] on a backend or peripheral fault.
+    fn public_from_private(
+        &self,
+        secret: &PrivateKey,
+    ) -> Result<PublicKey, DeriveError<Self::Error>>;
 }
 
 /// SHA-256 digest, used to derive the AES-256 key from the ECDH shared secret.

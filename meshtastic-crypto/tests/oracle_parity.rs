@@ -30,8 +30,8 @@
 #![cfg(feature = "software")]
 
 use meshtastic_crypto::{
-    AeadBackend, ChannelCipher, ChannelCipherBackend, NodeNum, PacketId, PublicKey, SoftwareCrypto,
-    expand_psk,
+    AeadBackend, ChannelCipher, ChannelCipherBackend, DeriveError, KeyAgreement, NodeNum, PacketId,
+    PrivateKey, PublicKey, SoftwareCrypto, expand_psk,
 };
 
 const FIXTURE: &str = include_str!("fixtures/oracle_parity.txt");
@@ -253,6 +253,113 @@ fn fixture_node_nums_are_distinct() {
     let before = nums.len();
     nums.dedup();
     assert_eq!(before, nums.len(), "corpus has two keys with one NodeNum");
+}
+
+/// Whether a private key carries RFC 7748's clamping — low three bits clear, bit 255
+/// clear, bit 254 set.
+///
+/// This classifies *corpus rows*; it does not reimplement anything the firmware does
+/// with the value. Which side of the split a row falls on decides what agreement with
+/// upstream even means for it.
+fn is_clamped(secret: &[u8]) -> bool {
+    secret[0] & 0x07 == 0 && secret[31] & 0xC0 == 0x40
+}
+
+fn pubkey_row(name: &str) -> Vec<&'static str> {
+    rows("pubkey")
+        .into_iter()
+        .find(|f| f[1] == name)
+        .unwrap_or_else(|| panic!("fixture has no pubkey case {name}"))
+}
+
+/// Deriving a node's own public key from its stored secret.
+///
+/// The fixture comes from `CryptoEngine::regeneratePublicKey`, which is what a booting
+/// node runs to recover its identity from config. Two different claims, split by
+/// whether the stored secret is clamped:
+///
+/// * **Clamped** — every secret a real device has written, because `Curve25519::dh1`
+///   clamps before it derives. Here we must agree byte for byte.
+/// * **Unclamped** — upstream's `eval` does not clamp on the way back out, so it
+///   derives a different point than RFC 7748 says that secret has. We clamp, so we
+///   deliberately differ. Pinned rather than papered over: this is the boundary of the
+///   agreement, and an unpinned deviation is how the last one survived for months.
+#[test]
+fn public_key_derivation_matches_firmware_for_stored_keys() {
+    let backend = SoftwareCrypto::new();
+    let cases = rows("pubkey");
+    assert!(!cases.is_empty(), "fixture has no pubkey cases");
+
+    for f in &cases {
+        let [_, name, private_key, ok, public_key] = f.as_slice() else {
+            panic!("malformed pubkey row: {f:?}");
+        };
+        let secret: [u8; 32] = unhex(private_key).try_into().expect("32-byte private key");
+        let secret = PrivateKey::from(secret);
+        let derived = backend.public_from_private(&secret);
+
+        if *ok == "0" {
+            // Upstream refused. The only input it refuses is an absent keypair, and we
+            // must refuse it too rather than deriving from a zero scalar.
+            assert_eq!(
+                derived.err(),
+                Some(DeriveError::BlankPrivateKey),
+                "case {name}: upstream refused this key; so must we"
+            );
+            continue;
+        }
+
+        let derived = derived.expect("non-blank key derives");
+        let expected = unhex(public_key);
+
+        if is_clamped(&unhex(private_key)) {
+            assert_eq!(
+                derived.as_bytes().as_slice(),
+                expected.as_slice(),
+                "case {name}: public key diverges from the firmware for a stored (clamped) secret"
+            );
+        } else {
+            assert_ne!(
+                derived.as_bytes().as_slice(),
+                expected.as_slice(),
+                "case {name}: an unclamped secret is expected to diverge — upstream's eval does \
+                 not clamp. If this now agrees, upstream changed and the port's clamping note is \
+                 stale"
+            );
+        }
+    }
+}
+
+/// *Why* the unclamped rows diverge: we clamp, so both forms of one secret give us the
+/// same public key, while upstream gives two.
+///
+/// This is the claim that makes the divergence benign for real devices and dangerous
+/// for imported keys, so it is worth stating separately from the row-by-row check.
+#[test]
+fn clamping_is_what_makes_the_raw_and_clamped_forms_agree_here() {
+    let backend = SoftwareCrypto::new();
+
+    for (raw, clamped) in [("alice_raw", "alice_clamped"), ("bob_raw", "bob_clamped")] {
+        let key = |name: &str| {
+            let bytes: [u8; 32] = unhex(pubkey_row(name)[2]).try_into().expect("32 bytes");
+            backend
+                .public_from_private(&PrivateKey::from(bytes))
+                .expect("non-blank")
+        };
+        let (from_raw, from_clamped) = (key(raw), key(clamped));
+
+        assert_eq!(
+            from_raw.as_bytes(),
+            from_clamped.as_bytes(),
+            "{raw} and {clamped} are the same scalar once clamped, so they must derive one key"
+        );
+        // And the consequence that actually bites: the address follows the key.
+        assert_eq!(
+            from_raw.node_num(),
+            from_clamped.node_num(),
+            "{raw}: a node's address must not depend on whether its stored secret was clamped"
+        );
+    }
 }
 
 /// A wrong-key CTR decrypt must still be length-preserving and must not match — a

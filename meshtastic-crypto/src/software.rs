@@ -10,6 +10,7 @@
 
 use core::convert::Infallible;
 
+use crate::error::DeriveError;
 use crate::keys::{PrivateKey, PublicKey};
 use crate::traits::{KeyAgreement, Sha256Backend};
 
@@ -164,6 +165,27 @@ impl KeyAgreement for SoftwareCrypto {
         let secret = x25519_dalek::StaticSecret::from(*our_private.as_bytes());
         let public = x25519_dalek::PublicKey::from(*their_public.as_bytes());
         Ok(secret.diffie_hellman(&public).to_bytes())
+    }
+
+    /// X25519 base-point multiplication.
+    ///
+    /// `StaticSecret` clamps on use, satisfying the trait's clamping obligation, and
+    /// that clamping is also why the all-zero result the trait forbids is unreachable:
+    /// a clamped scalar `s` has `s ≡ 0 (mod 8)` and `2^254 ≤ s < 2^255`. The only
+    /// multiples of the group order `L ≈ 2^252` in that range are `4L`…`7L`, and `L`
+    /// is odd, so none of them is a multiple of 8. Hence `s mod L ≠ 0`, `s·B` is never
+    /// the identity, and `from_derived` cannot be handed a non-contributory point.
+    fn public_from_private(
+        &self,
+        secret: &PrivateKey,
+    ) -> Result<PublicKey, DeriveError<Self::Error>> {
+        if secret.is_blank() {
+            return Err(DeriveError::BlankPrivateKey);
+        }
+        let s = x25519_dalek::StaticSecret::from(*secret.as_bytes());
+        Ok(PublicKey::from_derived(
+            x25519_dalek::PublicKey::from(&s).to_bytes(),
+        ))
     }
 }
 

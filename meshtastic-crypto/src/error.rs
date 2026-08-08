@@ -200,6 +200,46 @@ where
     }
 }
 
+/// Failure deriving a [`PublicKey`](crate::PublicKey) from a
+/// [`PrivateKey`](crate::PrivateKey).
+///
+/// `BlankPrivateKey` is modelled here rather than in the backend's error type, for
+/// the same reason [`AeadError::AuthFailed`] is: it is a property of the input, not
+/// a fault, so a software backend keeps `Error = Infallible`. It mirrors the
+/// firmware's own guard — `CryptoEngine::regeneratePublicKey` refuses an all-zero
+/// private key (`src/mesh/CryptoEngine.cpp:70`) — and matters because "all zeros" is
+/// exactly how stored config represents *no keypair yet*.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(feature = "debug", test), derive(Debug))]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum DeriveError<E> {
+    /// The private key was all zeros — an absent keypair, not a usable secret.
+    BlankPrivateKey,
+    /// The key-agreement backend (or its peripheral) reported a fault.
+    Backend(E),
+}
+
+#[cfg(any(feature = "debug", test))]
+impl<E: fmt::Display> fmt::Display for DeriveError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankPrivateKey => f.write_str("private key is all zeros (no keypair)"),
+            Self::Backend(e) => write!(f, "key-agreement backend error: {e}"),
+        }
+    }
+}
+
+#[cfg(any(feature = "debug", test))]
+impl<E: core::error::Error + 'static> core::error::Error for DeriveError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::BlankPrivateKey => None,
+            Self::Backend(e) => Some(e),
+        }
+    }
+}
+
 /// Error from the direct-message (PKC) path, parameterised by the single
 /// [`PkcCrypto::Error`](crate::PkcCrypto::Error).
 ///
