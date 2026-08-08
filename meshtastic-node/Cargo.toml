@@ -1,0 +1,48 @@
+[package]
+name = "meshtastic-node"
+description = "Meshtastic endpoint state: node identity, and the send/receive paths for packets that terminate here"
+readme = "README.md"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+
+# The vocabulary and the primitives. `NodeNum`, `PrivateKey` and `PublicKey` are
+# crypto's types, and identity is built on two of its operations — base-point
+# multiplication and SHA-256 — reached through the single-error `PkcCrypto` seam.
+#
+# Default features off, so this links crypto's value types and no cryptography; the
+# backend is supplied by the caller, which is what keeps this crate sans-io.
+meshtastic-crypto = { path = "../meshtastic-crypto", default-features = false }
+
+[dev-dependencies]
+# Self dev-dependency, same trick as the other crates: turns on `debug` for the dev
+# graph only, so tests can `assert_eq!` on these types without every test file
+# carrying its own feature gate.
+meshtastic-node = { path = ".", features = ["debug", "rng"] }
+
+# The software backend, for tests that actually derive keys.
+meshtastic-crypto = { path = "../meshtastic-crypto", features = ["software", "rng"] }
+
+[features]
+default = []
+# Derive `Debug` and implement `Display` + `core::error::Error`. Purely additive.
+#
+# Enables the same feature downstream: these types contain crypto's, whose `Debug` is
+# gated the same way, so a derive here does not compile unless theirs is on too.
+debug = ["meshtastic-crypto/debug"]
+std = ["debug", "meshtastic-crypto/std"]
+defmt = ["dep:defmt", "meshtastic-crypto/defmt"]
+# Minting a keypair needs an injected CSPRNG. Additive: without it, an identity can
+# still be recovered from a stored secret or built from a supplied keypair — only the
+# `Minted` branch of the boot decision disappears.
+rng = ["meshtastic-crypto/rng"]
+
+[lints]
+workspace = true

@@ -247,4 +247,14 @@ impl crate::pkc::PkcCrypto for SoftwareCrypto {
     fn sha256(&self, input: &[u8]) -> Result<[u8; 32], Self::Error> {
         Sha256Backend::sha256(self, input).map_err(|e| match e {})
     }
+
+    fn public_from_private(
+        &self,
+        secret: &PrivateKey,
+    ) -> Result<PublicKey, DeriveError<Self::Error>> {
+        KeyAgreement::public_from_private(self, secret).map_err(|e| match e {
+            DeriveError::BlankPrivateKey => DeriveError::BlankPrivateKey,
+            DeriveError::Backend(e) => match e {},
+        })
+    }
 }

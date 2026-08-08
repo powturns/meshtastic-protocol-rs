@@ -30,7 +30,7 @@
 //!   which preserves *which* backend failed — collapsing to one parameter loses
 //!   no information, it just stops the parameter count from multiplying.
 
-use crate::error::{AeadError, PkcError};
+use crate::error::{AeadError, DeriveError, PkcError};
 use crate::keys::{PrivateKey, PublicKey};
 use crate::traits::{AeadBackend, KeyAgreement, Sha256Backend};
 
@@ -83,6 +83,22 @@ pub trait PkcCrypto {
     /// # Errors
     /// Returns [`Self::Error`] on backend failure.
     fn sha256(&self, input: &[u8]) -> Result<[u8; 32], Self::Error>;
+
+    /// Derives the public key belonging to `secret`.
+    ///
+    /// Mirrors [`KeyAgreement::public_from_private`], including its clamping
+    /// obligation. Present on the composition seam because a node's *identity* is
+    /// derived here — a 2.8 node's address is a digest of its public key — so the
+    /// layer that owns identity would otherwise have to name a second backend
+    /// parameter for this one call.
+    ///
+    /// # Errors
+    /// [`DeriveError::BlankPrivateKey`] if `secret` is all zeros;
+    /// [`DeriveError::Backend`] on a backend fault.
+    fn public_from_private(
+        &self,
+        secret: &PrivateKey,
+    ) -> Result<PublicKey, DeriveError<Self::Error>>;
 }
 
 /// Builds a [`PkcCrypto`] from three independent fine-grained backends, so each
@@ -188,5 +204,17 @@ where
 
     fn sha256(&self, input: &[u8]) -> Result<[u8; 32], Self::Error> {
         self.hash.sha256(input).map_err(PkcError::Hash)
+    }
+
+    fn public_from_private(
+        &self,
+        secret: &PrivateKey,
+    ) -> Result<PublicKey, DeriveError<Self::Error>> {
+        self.key_agreement
+            .public_from_private(secret)
+            .map_err(|e| match e {
+                DeriveError::BlankPrivateKey => DeriveError::BlankPrivateKey,
+                DeriveError::Backend(e) => DeriveError::Backend(PkcError::KeyAgreement(e)),
+            })
     }
 }

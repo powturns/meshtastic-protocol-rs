@@ -137,6 +137,16 @@ jobs:
               --no-default-features ${f:+--features "$f"}
           done
 
+      # `rng` is the one that matters here: it is the only feature that changes which
+      # code exists (the minting branch), so a bare-metal build without it has to keep
+      # compiling — that is the shape of a provisioned device with no entropy source.
+      - name: Build meshtastic-node
+        run: |
+          for f in "" "rng" "debug" "defmt" "rng,debug,defmt"; do
+            cargo build -p meshtastic-node --target ${{ matrix.target }} \
+              --no-default-features ${f:+--features "$f"}
+          done
+
   docs:
     name: rustdoc
     runs-on: ubuntu-latest
