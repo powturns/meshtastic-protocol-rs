@@ -5,9 +5,13 @@
 //! rebroadcast) is a separate concern and a separate crate; mesh will depend on node,
 //! not the other way round.
 //!
-//! What exists today is [`identity`] — who this node is. A Meshtastic 2.8 node's
-//! address is a digest of its public key, so "who am I" and "what is my keypair" are
-//! one question, and answering it is the first thing a node does at boot.
+//! What exists today:
+//!
+//! * [`identity`] — who this node is. A Meshtastic 2.8 node's address is a digest of
+//!   its public key, so "who am I" and "what is my keypair" are one question, and
+//!   answering it is the first thing a node does at boot.
+//! * [`channels`] — the eight channel slots, and the 1-byte hash a receiver uses to
+//!   narrow which keys are worth trying on an inbound frame.
 //!
 //! ```
 //! # #[cfg(feature = "rng")] {
@@ -93,6 +97,7 @@
     )
 )]
 
+pub mod channels;
 pub mod identity;
 
 /// Re-export of the crypto crate this crate's public API is built against.

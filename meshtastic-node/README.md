@@ -15,7 +15,10 @@ crate decides what should happen and reports it.
 
 ## What exists today
 
-`identity` — who this node is.
+`identity` — who this node is. `channels` — the eight channel slots and the hash a
+receiver narrows on.
+
+### identity
 
 A Meshtastic 2.8 node's address is `crc32(public_key)`, so "who am I" and "what is my
 keypair" are the same question, and it has to be answered before the node can put its
@@ -38,6 +41,37 @@ The decision, in upstream's order:
    mint.
 4. **Compare the derived address** with the one the node had.
 
+### channels
+
+Eight slots, each `Disabled`, `Primary` or `Secondary`, and the 1-byte hash a frame
+header carries so a receiver knows which keys are worth trying.
+
+The hash is `xorHash(name) ^ xorHash(key)` — but **both operands are resolved, not
+literal**, and that is where a port goes wrong:
+
+- **The name is the effective name.** An empty name does not fold as the empty string;
+  upstream substitutes the modem preset's display name, so the default channel hashes
+  as though it were called `"LongFast"`. The legacy literal `"Default"` normalises to
+  empty first, so it lands on the same byte.
+- **The key is the expanded key.** A one-byte PSK indexes the default key, a short PSK
+  is zero-padded to 16 or 32 bytes, and a `Secondary` with no PSK borrows the
+  primary's — so a channel's hash can depend on a slot other than itself.
+
+Every one of those is pinned in `tests/oracle_channels.rs` against values produced by
+calling the firmware's own `Channels::fixupChannel`, because a wrong hash is the
+self-consistent kind of wrong: two nodes running the same wrong rule hear each other
+fine and no real device.
+
+`ChannelTable::new` takes the resolved default name as an **input**. Resolving it needs
+the modem-preset table, and this crate holds no preset tables by design —
+`meshtastic-radio` is deferred, and a partial copy here is how that decision would get
+undone by accident. The strings to pass are in the fixture, straight from
+`DisplayFormatters::getModemPresetDisplayName`.
+
+`matching()` yields *every* slot whose hash matches, in slot order: one byte over eight
+slots collides, and a neighbour's channel can collide with ours, so channel selection is
+a filter the receive path tries in turn — not a lookup.
+
 ## Three rules that are easy to lose in a port
 
 **A degraded boot freezes identity.** If config was present but would not decode, the
@@ -58,6 +92,15 @@ caller can do it; `needs_eviction()` is the predicate.
 `private_key.size == 32`, not blankness, so an all-zero secret of the right size is a
 failure to derive rather than a reason to mint. Reproduced: pass no stored secret to
 mean "none", and a blank one yields `DeriveError::BlankPrivateKey`.
+
+**A disabled slot is not a cleartext slot.** Both have "no key" loosely, and collapsing
+them would let a disabled channel accept traffic in the clear. `key()` returns `None`
+for disabled and `Some(ChannelKey::Cleartext)` for cleartext.
+
+**The no-primary repair is not arbitrary.** If no slot claims `Primary`, upstream
+promotes the `Secondary` at the current primary index — keeping its key material — and
+otherwise resets to slot 0 *without* promoting it, because promoting a zeroed disabled
+slot would produce a plaintext primary. `fixup()` returns which happened.
 
 ## The compromised-key blocklist
 
@@ -105,6 +148,6 @@ keypair; the branch that would have minted returns `Declined::MintUnavailable`.
 
 ## Status
 
-Identity only. The channel table, channel-hash resolution and trial-decrypt loop, the
+Identity and the channel table. The trial-decrypt loop that consumes `matching()`, the
 `PeerKey` port, the delivery-dedup cache, and the send/receive state machines in
 `specs/send.allium` and `specs/receive.allium` are all still to come.
