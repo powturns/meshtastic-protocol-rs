@@ -26,14 +26,22 @@ meshtastic-crypto = { path = "../meshtastic-crypto", default-features = false }
 # across the workspace, per the root manifest's note.
 heapless = { workspace = true }
 
+# The frame header this path reads, and the `Data` body it decodes into. Node sits
+# above wire, so this is the layering direction; wire re-exports meshtastic-proto, so
+# `Data` here is the same type a caller gets from there.
+meshtastic-wire = { path = "../meshtastic-wire", default-features = false }
+meshtastic-proto = { path = "../meshtastic-proto", default-features = false }
+
 [dev-dependencies]
 # Self dev-dependency, same trick as the other crates: turns on `debug` for the dev
 # graph only, so tests can `assert_eq!` on these types without every test file
 # carrying its own feature gate.
 meshtastic-node = { path = ".", features = ["debug", "rng"] }
 
-# The software backend, for tests that actually derive keys.
+# The software backend, for tests that actually derive keys and run the ciphers.
 meshtastic-crypto = { path = "../meshtastic-crypto", features = ["software", "rng"] }
+meshtastic-wire = { path = "../meshtastic-wire", features = ["debug"] }
+meshtastic-proto = { path = "../meshtastic-proto", features = ["debug"] }
 
 [features]
 default = []
@@ -41,9 +49,9 @@ default = []
 #
 # Enables the same feature downstream: these types contain crypto's, whose `Debug` is
 # gated the same way, so a derive here does not compile unless theirs is on too.
-debug = ["meshtastic-crypto/debug"]
-std = ["debug", "meshtastic-crypto/std"]
-defmt = ["dep:defmt", "meshtastic-crypto/defmt", "heapless/defmt"]
+debug = ["meshtastic-crypto/debug", "meshtastic-wire/debug", "meshtastic-proto/debug"]
+std = ["debug", "meshtastic-crypto/std", "meshtastic-wire/std", "meshtastic-proto/std"]
+defmt = ["dep:defmt", "meshtastic-crypto/defmt", "meshtastic-wire/defmt", "meshtastic-proto/defmt", "heapless/defmt"]
 # Minting a keypair needs an injected CSPRNG. Additive: without it, an identity can
 # still be recovered from a stored secret or built from a supplied keypair — only the
 # `Minted` branch of the boot decision disappears.

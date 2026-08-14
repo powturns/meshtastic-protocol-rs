@@ -12,6 +12,8 @@
 //!   answering it is the first thing a node does at boot.
 //! * [`channels`] — the eight channel slots, and the 1-byte hash a receiver uses to
 //!   narrow which keys are worth trying on an inbound frame.
+//! * [`receive`] — the trial-decrypt loop: PKC first behind its gate, then each
+//!   hash-matching channel, until something parses as a `Data`.
 //!
 //! ```
 //! # #[cfg(feature = "rng")] {
@@ -99,6 +101,7 @@
 
 pub mod channels;
 pub mod identity;
+pub mod receive;
 
 /// Re-export of the crypto crate this crate's public API is built against.
 ///

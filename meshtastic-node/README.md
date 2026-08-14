@@ -16,7 +16,8 @@ crate decides what should happen and reports it.
 ## What exists today
 
 `identity` — who this node is. `channels` — the eight channel slots and the hash a
-receiver narrows on.
+receiver narrows on. `receive` — the trial-decrypt loop that turns a frame into a
+`Data`, or decides it was never for us.
 
 ### identity
 
@@ -72,6 +73,34 @@ undone by accident. The strings to pass are in the fixture, straight from
 slots collides, and a neighbour's channel can collide with ours, so channel selection is
 a filter the receive path tries in turn — not a lookup.
 
+### receive
+
+Upstream's `Router::perhapsDecode` (`Router.cpp:554-665`), sans-io. Two paths tried in
+order: PKC behind a five-part gate, then the channel loop over every hash-matching slot.
+
+```rust,ignore
+let rx = Receiver::new(&identity, &channels, &channel_cipher, &direct, &peer_keys)
+    .with_admin_keys(&admin_keys);
+
+match rx.receive(&header, &ciphertext, &mut body) {
+    Reception::Accepted(Accepted::Direct { sender_key, .. }) => { /* authenticated */ }
+    Reception::Accepted(Accepted::Channel { index, .. }) => { /* parsed, not verified */ }
+    Reception::Discarded(reason) => { /* not ours, or nothing decoded */ }
+}
+```
+
+**Acceptance on the channel path is a heuristic, not a verification.** AES-CTR has no
+tag: a candidate is accepted because its plaintext *parsed* as a `Data` with a known
+portnum. Random bytes do that at a low but non-zero rate, and with `k` hash-colliding
+channels the rate multiplies by `k`. `Accepted` keeps `Direct` and `Channel` apart so a
+caller cannot read the weaker claim as the stronger one — and `Discarded::NoChannelDecoded`
+is deliberately *not* named like an authentication failure, because there is no
+authentication to fail.
+
+A node that does no PKC uses `Receiver::channel_only`, which links no AES-CCM, no X25519
+and no SHA-256. That is why this takes two backend parameters rather than one: the direct
+path is roughly three times the code size of the path a channel-only node uses.
+
 ## Three rules that are easy to lose in a port
 
 **A degraded boot freezes identity.** If config was present but would not decode, the
@@ -101,6 +130,22 @@ for disabled and `Some(ChannelKey::Cleartext)` for cleartext.
 promotes the `Secondary` at the current primary index — keeping its key material — and
 otherwise resets to slot 0 *without* promoting it, because promoting a zeroed disabled
 slot would produce a plaintext primary. `fixup()` returns which happened.
+
+**A PKC decrypt that authenticates but fails to parse aborts everything.** It does not
+fall through to the channel loop: the AEAD already proved who produced those bytes, so no
+other key could decode them and the payload is simply malformed (`Router.cpp:623-628`).
+Falling through would let a channel key "decode" a message authenticated to someone else.
+
+**A rejected legacy DM aborts the loop, not the iteration.** An unlicensed node that
+finds a `TEXT_MESSAGE_APP` addressed to itself on a *channel* refuses it — text DMs must
+be PKC — and upstream `return`s rather than `continue`s (`Router.cpp:653-656`). A port
+using `continue` would let the next hash-colliding channel accept the very message the
+rule exists to reject.
+
+**Every attempt starts from a fresh copy of the ciphertext.** This matters more than it
+looks: the PKC path *zeroes* its buffer on tag failure, so decrypting in place would hand
+the channel loop 239 zero bytes after one failed direct-message attempt. The caller's
+buffer is never written at all.
 
 ## The compromised-key blocklist
 
@@ -148,6 +193,6 @@ keypair; the branch that would have minted returns `Declined::MintUnavailable`.
 
 ## Status
 
-Identity and the channel table. The trial-decrypt loop that consumes `matching()`, the
-`PeerKey` port, the delivery-dedup cache, and the send/receive state machines in
-`specs/send.allium` and `specs/receive.allium` are all still to come.
+Identity, the channel table, and the receive path's trial-decrypt loop. Still to come:
+the delivery-dedup cache, the send path, and the surrounding state machines in
+`specs/send.allium` and `specs/receive.allium`.
